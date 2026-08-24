@@ -17,6 +17,16 @@ The Pableric kernel requires AVX-512, so headline results must be collected on
 the AWS AVX-512 machine. See `benchmarks/gaussian/README.md` for the exact build
 and size-sweep commands.
 
+## Fused European pricing experiment
+
+`benchmarks/european-clean` contains an independent clean-room AVX-512 pricer
+that fuses dimension-one Sobol sampling, a direct-payoff cubic, and reduction
+without materializing intermediate arrays. Its optional controlled harness
+compares the clean prepared kernel with Pableric's public European SDK binary
+in the same process using alternating ABBA order. See
+`benchmarks/european-clean/README.md` for correctness and AWS benchmark
+commands.
+
 ## Sobol comparison
 
 This is a single-threaded, speed-only comparison of CPU Sobol generators:
