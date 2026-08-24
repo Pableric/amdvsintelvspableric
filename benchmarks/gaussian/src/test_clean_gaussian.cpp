@@ -91,13 +91,19 @@ int main() {
         void* batch_streaming_raw = nullptr;
         void* interleaved_cached_raw = nullptr;
         void* interleaved_streaming_raw = nullptr;
+        void* native16_raw = nullptr;
+        void* interleaved16_cached_raw = nullptr;
+        void* interleaved16_streaming_raw = nullptr;
         const std::size_t bytes = clean_gaussian::kBlockSize * sizeof(float);
         if (posix_memalign(&cached_raw, 64, bytes) != 0 ||
             posix_memalign(&streaming_raw, 64, bytes) != 0 ||
             posix_memalign(&batch_cached_raw, 64, 8U * bytes) != 0 ||
             posix_memalign(&batch_streaming_raw, 64, 8U * bytes) != 0 ||
             posix_memalign(&interleaved_cached_raw, 64, 8U * bytes) != 0 ||
-            posix_memalign(&interleaved_streaming_raw, 64, 8U * bytes) != 0) {
+            posix_memalign(&interleaved_streaming_raw, 64, 8U * bytes) != 0 ||
+            posix_memalign(&native16_raw, 64, 16U * bytes) != 0 ||
+            posix_memalign(&interleaved16_cached_raw, 64, 16U * bytes) != 0 ||
+            posix_memalign(&interleaved16_streaming_raw, 64, 16U * bytes) != 0) {
             throw std::runtime_error("posix_memalign failed");
         }
         auto* cached = static_cast<float*>(cached_raw);
@@ -106,6 +112,9 @@ int main() {
         auto* batch_streaming = static_cast<float*>(batch_streaming_raw);
         auto* interleaved_cached = static_cast<float*>(interleaved_cached_raw);
         auto* interleaved_streaming = static_cast<float*>(interleaved_streaming_raw);
+        auto* native16 = static_cast<float*>(native16_raw);
+        auto* interleaved16_cached = static_cast<float*>(interleaved16_cached_raw);
+        auto* interleaved16_streaming = static_cast<float*>(interleaved16_streaming_raw);
 
         if (clean_gaussian::generate(
                 batch_cached, 8U, clean_gaussian::StoreMode::cached) != 0 ||
@@ -146,6 +155,45 @@ int main() {
                                        block * 2U * kEdgeStrata;
             if (std::memcmp(native, interleaved, 2U * kEdgeStrata * sizeof(float)) != 0) {
                 throw std::runtime_error("interleaved tail permutation mismatch");
+            }
+        }
+
+        if (clean_gaussian::generate(
+                native16, 16U, clean_gaussian::StoreMode::cached) != 0 ||
+            clean_gaussian::generate_interleaved16(
+                interleaved16_cached, 16U, clean_gaussian::StoreMode::cached) != 0 ||
+            clean_gaussian::generate_interleaved16(
+                interleaved16_streaming, 16U, clean_gaussian::StoreMode::streaming) != 0 ||
+            std::memcmp(interleaved16_cached,
+                        interleaved16_streaming,
+                        16U * bytes) != 0) {
+            throw std::runtime_error("interleaved16 cached/streaming generation mismatch");
+        }
+        for (std::uint32_t position = 0; position < kCentralCount; position += 16U) {
+            for (std::uint32_t block = 0; block < 16U; ++block) {
+                const float* native = native16 +
+                                      static_cast<std::uint64_t>(block) *
+                                          clean_gaussian::kBlockSize +
+                                      position;
+                const float* interleaved = interleaved16_cached +
+                                           (static_cast<std::uint64_t>(position / 16U) * 16U +
+                                            block) *
+                                               16U;
+                if (std::memcmp(native, interleaved, 16U * sizeof(float)) != 0) {
+                    throw std::runtime_error("interleaved16 central permutation mismatch");
+                }
+            }
+        }
+        for (std::uint32_t block = 0; block < 16U; ++block) {
+            const float* native = native16 +
+                                  static_cast<std::uint64_t>(block) *
+                                      clean_gaussian::kBlockSize +
+                                  kCentralCount;
+            const float* interleaved = interleaved16_cached +
+                                       static_cast<std::uint64_t>(kCentralCount) * 16U +
+                                       block * 2U * kEdgeStrata;
+            if (std::memcmp(native, interleaved, 2U * kEdgeStrata * sizeof(float)) != 0) {
+                throw std::runtime_error("interleaved16 tail permutation mismatch");
             }
         }
 
@@ -260,6 +308,9 @@ int main() {
         std::free(batch_streaming_raw);
         std::free(interleaved_cached_raw);
         std::free(interleaved_streaming_raw);
+        std::free(native16_raw);
+        std::free(interleaved16_cached_raw);
+        std::free(interleaved16_streaming_raw);
         return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7
                    ? 0
                    : 1;

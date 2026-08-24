@@ -27,6 +27,10 @@ int generate(float* output, std::uint64_t num_blocks, StoreMode mode);
 // blocks at 16-value vector granularity to create one contiguous store stream.
 int generate_interleaved(float* output, std::uint64_t num_blocks, StoreMode mode);
 
+// Same interleaved contract with sixteen block offsets reused per coefficient
+// load. Exposed separately so hardware can select the better tile empirically.
+int generate_interleaved16(float* output, std::uint64_t num_blocks, StoreMode mode);
+
 // Correctness hook: generate one block at an arbitrary public Sobol block index.
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode);
 

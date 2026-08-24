@@ -187,6 +187,7 @@ struct Comparison {
     const Summary* clean_cached = nullptr;
     const Summary* clean_streaming = nullptr;
     const Summary* clean_streaming_interleaved = nullptr;
+    const Summary* clean_streaming_interleaved16 = nullptr;
     const Summary* mkl = nullptr;
     const Summary* openrng_icdf = nullptr;
     const Summary* openrng_boxmuller2 = nullptr;
@@ -421,13 +422,16 @@ Summary benchmark_clean(float* output,
                         int iterations,
                         clean_gaussian::StoreMode store_mode,
                         const std::string& name,
-                        bool interleaved = false) {
+                        bool interleaved = false,
+                        bool interleaved16 = false) {
     // Table and exact-tail construction is setup work, not generation work.
     const auto setup_start = Clock::now();
     clean_gaussian::prepare_blocks(blocks);
     const auto setup_end = Clock::now();
     auto generate = [&]() {
-        const int rc = interleaved
+        const int rc = interleaved16
+                           ? clean_gaussian::generate_interleaved16(output, blocks, store_mode)
+                       : interleaved
                            ? clean_gaussian::generate_interleaved(output, blocks, store_mode)
                            : clean_gaussian::generate(output, blocks, store_mode);
         if (rc != 0) {
@@ -605,6 +609,8 @@ Comparison compare_summaries(const std::vector<Summary>& summaries) {
     comparison.clean_streaming = find_summary(summaries, "clean_avx512_streaming");
     comparison.clean_streaming_interleaved =
         find_summary(summaries, "clean_avx512_streaming_interleaved");
+    comparison.clean_streaming_interleaved16 =
+        find_summary(summaries, "clean_avx512_streaming_interleaved16");
     comparison.mkl = find_summary(summaries, "mkl_vsl_sobol_gaussian_icdf");
     comparison.openrng_icdf = find_summary(summaries, "openrng_sobol_gaussian_icdf");
     comparison.openrng_boxmuller2 = find_summary(summaries, "openrng_sobol_gaussian_boxmuller2");
@@ -663,6 +669,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
     print_clean_comparison(comparison.clean_streaming, "CleanStreaming");
     print_clean_comparison(comparison.clean_streaming_interleaved,
                            "CleanStreamingInterleaved");
+    print_clean_comparison(comparison.clean_streaming_interleaved16,
+                           "CleanStreamingInterleaved16");
     if (comparison.sdk && comparison.mkl && comparison.mkl->warm_median_seconds > 0.0) {
         const double speedup = comparison.mkl->warm_median_seconds / comparison.sdk->warm_median_seconds;
         std::cout << "SDK_vs_MKL_speedup=" << fmt_or_na(speedup, 3) << "x"
@@ -709,6 +717,10 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
             comparison.clean_streaming_interleaved
                 ? warm_median_gib_per_second(*comparison.clean_streaming_interleaved, bytes)
                 : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_interleaved16_gibps =
+            comparison.clean_streaming_interleaved16
+                ? warm_median_gib_per_second(*comparison.clean_streaming_interleaved16, bytes)
+                : std::numeric_limits<double>::quiet_NaN();
         const double mkl_gibps = comparison.mkl ? warm_median_gib_per_second(*comparison.mkl, bytes)
                                                 : std::numeric_limits<double>::quiet_NaN();
         const double openrng_icdf_gibps = comparison.openrng_icdf
@@ -740,11 +752,18 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                 ? comparison.sdk->warm_median_seconds /
                       comparison.clean_streaming_interleaved->warm_median_seconds
                 : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_interleaved16_vs_sdk =
+            comparison.clean_streaming_interleaved16
+                ? comparison.sdk->warm_median_seconds /
+                      comparison.clean_streaming_interleaved16->warm_median_seconds
+                : std::numeric_limits<double>::quiet_NaN();
         std::cout << "COMPARE sdk_gibps=" << fmt_or_na(sdk_gibps)
                   << " clean_cached_gibps=" << fmt_or_na(clean_cached_gibps)
                   << " clean_streaming_gibps=" << fmt_or_na(clean_streaming_gibps)
                   << " clean_streaming_interleaved_gibps="
                   << fmt_or_na(clean_streaming_interleaved_gibps)
+                  << " clean_streaming_interleaved16_gibps="
+                  << fmt_or_na(clean_streaming_interleaved16_gibps)
                   << " mkl_gibps=" << fmt_or_na(mkl_gibps)
                   << " openrng_icdf_gibps=" << fmt_or_na(openrng_icdf_gibps)
                   << " openrng_boxmuller2_gibps=" << fmt_or_na(openrng_boxmuller2_gibps)
@@ -756,6 +775,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                   << " clean_streaming_vs_sdk_speedup=" << fmt_or_na(clean_streaming_vs_sdk, 3)
                   << " clean_streaming_interleaved_vs_sdk_speedup="
                   << fmt_or_na(clean_streaming_interleaved_vs_sdk, 3)
+                  << " clean_streaming_interleaved16_vs_sdk_speedup="
+                  << fmt_or_na(clean_streaming_interleaved16_vs_sdk, 3)
                   << "\n";
     }
     std::cout << "\n";
@@ -966,6 +987,17 @@ int main(int argc, char** argv) {
                 options.iterations,
                 clean_gaussian::StoreMode::streaming,
                 "clean_avx512_streaming_interleaved",
+                true));
+            std::fill(output, output + count, 0.0f);
+            summaries.push_back(benchmark_clean(
+                output,
+                options.blocks,
+                count,
+                options.warmup,
+                options.iterations,
+                clean_gaussian::StoreMode::streaming,
+                "clean_avx512_streaming_interleaved16",
+                true,
                 true));
         }
         if (run_mkl) {

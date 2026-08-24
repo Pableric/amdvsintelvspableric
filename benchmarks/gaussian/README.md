@@ -1,10 +1,11 @@
 # Gaussian SDK vs oneMKL vs AMD OpenRNG
 
-This benchmark measures six single-threaded `float` Gaussian paths:
+This benchmark measures seven single-threaded `float` Gaussian paths:
 
 - Independent clean-room AVX-512 Sobol Gaussian, cached stores
 - Independent clean-room AVX-512 Sobol Gaussian, streaming stores
 - Independent clean-room AVX-512 Sobol Gaussian, interleaved streaming stores
+- Independent clean-room AVX-512 Sobol Gaussian, 16-block interleaved stores
 - Pableric `generate_sobol` (dimension 1, native 8192-value blocks, AVX-512)
 - Intel oneMKL Sobol + Gaussian ICDF (dimension 1)
 - AMD OpenRNG Sobol + Gaussian ICDF (dimension 1)
@@ -46,6 +47,11 @@ from each block. This preserves the exact point set and coefficient reuse while
 turning eight 32-KiB-strided non-temporal streams into one contiguous stream.
 Its layout is a different documented permutation and is suitable only when the
 consumer is insensitive to point order.
+
+`clean_avx512_streaming_interleaved16` applies the same contiguous layout to a
+sixteen-block tile. It halves coefficient traffic relative to the eight-block
+candidate and is kept as a separate row because the larger live-register set
+and loop body can help or hurt depending on the microarchitecture.
 
 ## Requirements
 
@@ -117,6 +123,7 @@ The directly comparable coordinatewise-ICDF rows are:
 clean_avx512_cached
 clean_avx512_streaming
 clean_avx512_streaming_interleaved
+clean_avx512_streaming_interleaved16
 sdk_generate_sobol
 mkl_vsl_sobol_gaussian_icdf
 openrng_sobol_gaussian_icdf

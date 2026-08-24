@@ -217,12 +217,13 @@ void generate_block_group_kernel(float* output,
     }
 }
 
+template <std::uint32_t Group>
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 void generate_block_group_interleaved_kernel(float* output,
                                              std::uint32_t first_block,
                                              bool streaming) {
-    __m512 offsets[kBlockGroup];
-    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+    __m512 offsets[Group];
+    for (std::uint32_t lane = 0; lane < Group; ++lane) {
         const std::uint32_t offset = block_offset(first_block + lane);
         offsets[lane] = _mm512_set1_ps(static_cast<float>(offset) * kInvOffsetCountF);
     }
@@ -236,8 +237,8 @@ void generate_block_group_interleaved_kernel(float* output,
         const __m512 c1 = _mm512_load_ps(g_c1.data() + position);
         const __m512 c2 = _mm512_load_ps(g_c2.data() + position);
         const __m512 c3 = _mm512_load_ps(g_c3.data() + position);
-#pragma GCC unroll 8
-        for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+#pragma GCC unroll 16
+        for (std::uint32_t lane = 0; lane < Group; ++lane) {
             __m512 z = _mm512_fmadd_ps(c3, offsets[lane], c2);
             z = _mm512_fmadd_ps(z, offsets[lane], c1);
             z = _mm512_fmadd_ps(z, offsets[lane], c0);
@@ -247,12 +248,12 @@ void generate_block_group_interleaved_kernel(float* output,
                 _mm512_store_ps(destination + lane * 16U, z);
             }
         }
-        destination += kBlockGroup * 16U;
+        destination += Group * 16U;
     }
 
     // Keep the sixteen lower and sixteen upper tail values for each block in
     // adjacent vectors at the end of the interleaved tile.
-    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+    for (std::uint32_t lane = 0; lane < Group; ++lane) {
         const std::uint32_t block = first_block + lane;
         const float* edges =
             g_edge_values.data() + static_cast<std::uint64_t>(block) * kEdgeValuesPerBlock;
@@ -290,14 +291,15 @@ int generate_kernel(float* output, std::uint64_t num_blocks, bool streaming) {
     return 0;
 }
 
+template <std::uint32_t Group>
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 int generate_interleaved_kernel(float* output,
                                 std::uint64_t num_blocks,
                                 bool streaming) {
     std::uint32_t block = 0;
-    for (; block + kBlockGroup <= static_cast<std::uint32_t>(num_blocks);
-         block += kBlockGroup) {
-        generate_block_group_interleaved_kernel(
+    for (; block + Group <= static_cast<std::uint32_t>(num_blocks);
+         block += Group) {
+        generate_block_group_interleaved_kernel<Group>(
             output + static_cast<std::uint64_t>(block) * kBlockSize,
             block,
             streaming);
@@ -398,7 +400,25 @@ int generate_interleaved(float* output,
     const bool streaming = mode == StoreMode::streaming ||
                            (mode == StoreMode::automatic &&
                             bytes >= 4U * 1024U * 1024U);
-    return generate_interleaved_kernel(output, num_blocks, streaming);
+    return generate_interleaved_kernel<kBlockGroup>(output, num_blocks, streaming);
+}
+
+int generate_interleaved16(float* output,
+                           std::uint64_t num_blocks,
+                           StoreMode mode) {
+    constexpr std::uint32_t group = 16;
+    if (output == nullptr || num_blocks == 0 || num_blocks > kMaxBlocks ||
+        !avx512_supported() ||
+        (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {
+        return -1;
+    }
+    prepare_blocks(num_blocks);
+    const std::uint64_t bytes =
+        num_blocks * static_cast<std::uint64_t>(kBlockSize) * sizeof(float);
+    const bool streaming = mode == StoreMode::streaming ||
+                           (mode == StoreMode::automatic &&
+                            bytes >= 4U * 1024U * 1024U);
+    return generate_interleaved_kernel<group>(output, num_blocks, streaming);
 }
 
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode) {
