@@ -94,14 +94,16 @@ void add_sample(const char *name, const Measurement &measurement,
 }
 
 void print_summary(const char *name, const std::vector<double> &times,
-                   std::uint64_t samples, double price, double analytic) {
+                   std::uint64_t samples, double price, double reference,
+                   double analytic) {
   const double seconds = median(times);
-  std::cout << "SUMMARY name=" << name << " samples=" << times.size()
+  std::cout << "SUMMARY name=" << name << " observations=" << times.size()
             << " median_seconds=" << seconds << " gvalues_per_s="
             << (static_cast<double>(samples) / seconds / 1.0e9)
             << " ns_per_value="
             << (seconds * 1.0e9 / static_cast<double>(samples))
             << " price=" << price
+            << " abs_error_vs_same_points=" << std::abs(price - reference)
             << " abs_error_vs_black_scholes=" << std::abs(price - analytic)
             << '\n';
 }
@@ -141,7 +143,7 @@ int main(int argc, char **argv) {
         clean_european::OptionType::call};
     const european_price_request_t sdk_request{
         100.0f, 100.0f, 0.05f,         0.2f,
-        1.0f,   blocks, EUROPEAN_CALL, EUROPEAN_MODE_GAUSSIAN_EXP_REDUCED_FMA};
+        1.0f,   blocks, EUROPEAN_CALL, EUROPEAN_MODE_ORDERED_D1_MIN_FMA};
     const std::uint64_t samples = blocks * clean_european::kBlockSize;
 
     const auto clean_setup_start = Clock::now();
@@ -167,9 +169,10 @@ int main(int argc, char **argv) {
     };
     const auto run_sdk = [&]() {
       european_price_result_t result{};
-      const int status = european_price_prepared(sdk_prepared, &result);
+      const int status =
+          european_price_prepared_points(sdk_prepared, samples, &result);
       if (status != 0) {
-        throw std::runtime_error("european_price_prepared failed: " +
+        throw std::runtime_error("european_price_prepared_points failed: " +
                                  std::to_string(status));
       }
       return result.price;
@@ -198,12 +201,12 @@ int main(int argc, char **argv) {
               << " target_ms=" << target_ms
               << " clean_batch_calls=" << clean_calls
               << " sdk_batch_calls=" << sdk_calls
-              << " order=alternating_ABBA mode=sdk_reduced_fma\n";
+              << " order=alternating_ABBA mode=sdk_ordered_d1_min_fma\n";
     std::cout << "SETUP name=clean_group12 seconds=" << clean_setup_seconds
               << " first_generation_seconds=" << clean_first.seconds
               << " first_total_seconds="
               << (clean_setup_seconds + clean_first.seconds) << '\n';
-    std::cout << "SETUP name=pableric_sdk seconds=" << sdk_setup_seconds
+    std::cout << "SETUP name=pableric_sdk_mode9 seconds=" << sdk_setup_seconds
               << " first_generation_seconds=" << sdk_first.seconds
               << " first_total_seconds="
               << (sdk_setup_seconds + sdk_first.seconds) << '\n';
@@ -224,8 +227,8 @@ int main(int argc, char **argv) {
         clean_price = a1.price;
         sdk_price = b1.price;
         add_sample("clean_group12", a0, samples, clean_times);
-        add_sample("pableric_sdk", b0, samples, sdk_times);
-        add_sample("pableric_sdk", b1, samples, sdk_times);
+        add_sample("pableric_sdk_mode9", b0, samples, sdk_times);
+        add_sample("pableric_sdk_mode9", b1, samples, sdk_times);
         add_sample("clean_group12", a1, samples, clean_times);
       } else {
         const Measurement b0 = measure_batch(run_sdk, sdk_calls);
@@ -234,16 +237,29 @@ int main(int argc, char **argv) {
         const Measurement b1 = measure_batch(run_sdk, sdk_calls);
         clean_price = a1.price;
         sdk_price = b1.price;
-        add_sample("pableric_sdk", b0, samples, sdk_times);
+        add_sample("pableric_sdk_mode9", b0, samples, sdk_times);
         add_sample("clean_group12", a0, samples, clean_times);
         add_sample("clean_group12", a1, samples, clean_times);
-        add_sample("pableric_sdk", b1, samples, sdk_times);
+        add_sample("pableric_sdk_mode9", b1, samples, sdk_times);
       }
     }
 
+    const auto reference_start = Clock::now();
+    const clean_european::ReferencePair references =
+        clean_european::high_precision_reference_pair(
+            clean_request, clean_european::kBlockSize);
+    const auto reference_stop = Clock::now();
+    const double reference_seconds =
+        std::chrono::duration<double>(reference_stop - reference_start).count();
     const double analytic = clean_european::black_scholes(clean_request);
-    print_summary("clean_group12", clean_times, samples, clean_price, analytic);
-    print_summary("pableric_sdk", sdk_times, samples, sdk_price, analytic);
+    std::cout << "REFERENCE precision=long_double_erfc_exp_compensated"
+              << " clean_start_index=0 sdk_start_index=8192 seconds="
+              << reference_seconds << " clean_price=" << references.clean.price
+              << " sdk_price=" << references.shifted.price << '\n';
+    print_summary("clean_group12", clean_times, samples, clean_price,
+                  references.clean.price, analytic);
+    print_summary("pableric_sdk_mode9", sdk_times, samples, sdk_price,
+                  references.shifted.price, analytic);
     const double clean_median = median(clean_times);
     const double sdk_median = median(sdk_times);
     std::cout << "COMPARE clean_vs_sdk_speedup=" << (sdk_median / clean_median)
@@ -251,8 +267,8 @@ int main(int argc, char **argv) {
               << (static_cast<double>(samples) / clean_median / 1.0e9)
               << " sdk_gvalues_per_s="
               << (static_cast<double>(samples) / sdk_median / 1.0e9)
-              << " price_difference=" << std::abs(clean_price - sdk_price)
-              << '\n';
+              << " price_difference_different_point_sets="
+              << std::abs(clean_price - sdk_price) << '\n';
     european_prepared_destroy(sdk_prepared);
     return price_sink == -1.0 ? 1 : 0;
   } catch (const std::exception &error) {

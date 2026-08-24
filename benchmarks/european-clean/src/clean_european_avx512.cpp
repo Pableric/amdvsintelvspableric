@@ -84,6 +84,27 @@ double normal_cdf(double x) {
   return 0.5 * std::erfc(-x * inv_sqrt_2);
 }
 
+long double inverse_normal_long_double(long double p) {
+  if (p <= 0.0L)
+    return -std::numeric_limits<long double>::infinity();
+  if (p >= 1.0L)
+    return std::numeric_limits<long double>::infinity();
+
+  long double x =
+      static_cast<long double>(inverse_normal(static_cast<double>(p)));
+  constexpr long double inv_sqrt_2 =
+      0.70710678118654752440084436210484903928483593768847L;
+  constexpr long double inv_sqrt_2pi =
+      0.39894228040143267793994605993438186847585863116493L;
+  for (int iteration = 0; iteration < 3; ++iteration) {
+    const long double error = 0.5L * std::erfc(-x * inv_sqrt_2) - p;
+    const long double pdf = inv_sqrt_2pi * std::exp(-0.5L * x * x);
+    const long double correction = error / pdf;
+    x -= correction / (1.0L + 0.5L * x * correction);
+  }
+  return x;
+}
+
 std::uint32_t reverse_bits32(std::uint32_t x) {
   x = ((x & 0x55555555U) << 1U) | ((x >> 1U) & 0x55555555U);
   x = ((x & 0x33333333U) << 2U) | ((x >> 2U) & 0x33333333U);
@@ -354,6 +375,71 @@ Result scalar_reference(const Contract &contract) {
   }
   const std::uint64_t samples = contract.blocks * kBlockSize;
   return {sum / static_cast<double>(samples), sum, samples};
+}
+
+ReferencePair high_precision_reference_pair(const Contract &contract,
+                                            std::uint64_t shift) {
+  validate_contract(contract);
+  const std::uint64_t samples = contract.blocks * kBlockSize;
+  constexpr std::uint64_t sobol_period = std::uint64_t{1} << 32U;
+  if (shift > sobol_period || samples > sobol_period - shift) {
+    throw std::invalid_argument("reference range exceeds the D1 Sobol period");
+  }
+
+  const long double s0 = contract.s0;
+  const long double strike = contract.strike;
+  const long double rate = contract.rate;
+  const long double sigma = contract.sigma;
+  const long double maturity = contract.maturity;
+  const long double discount = std::exp(-rate * maturity);
+  const long double drift = (rate - 0.5L * sigma * sigma) * maturity;
+  const long double volatility = sigma * std::sqrt(maturity);
+  constexpr long double inv_two32 = 1.0L / 4294967296.0L;
+
+  long double sum = 0.0L;
+  long double compensation = 0.0L;
+  long double prefix_shift = 0.0L;
+  long double prefix_samples = 0.0L;
+  const std::uint64_t end = samples + shift;
+  for (std::uint64_t index = 0; index < end; ++index) {
+    if (index == shift)
+      prefix_shift = sum + compensation;
+    if (index == samples)
+      prefix_samples = sum + compensation;
+
+    const std::uint32_t sobol_integer =
+        reverse_bits32(static_cast<std::uint32_t>(index) ^
+                       (static_cast<std::uint32_t>(index) >> 1U));
+    const long double p = static_cast<long double>(sobol_integer) * inv_two32;
+    long double stock;
+    if (volatility == 0.0L) {
+      stock = s0 * std::exp(drift);
+    } else if (p == 0.0L) {
+      stock = 0.0L;
+    } else {
+      stock = s0 * std::exp(drift + volatility * inverse_normal_long_double(p));
+    }
+    const long double intrinsic =
+        contract.type == OptionType::call ? stock - strike : strike - stock;
+    const long double payoff = discount * std::max(intrinsic, 0.0L);
+
+    const long double next = sum + payoff;
+    if (std::abs(sum) >= std::abs(payoff)) {
+      compensation += (sum - next) + payoff;
+    } else {
+      compensation += (payoff - next) + sum;
+    }
+    sum = next;
+  }
+  const long double prefix_end = sum + compensation;
+  if (samples == end)
+    prefix_samples = prefix_end;
+  const long double clean_sum = prefix_samples;
+  const long double shifted_sum = prefix_end - prefix_shift;
+  return {{static_cast<double>(clean_sum / samples),
+           static_cast<double>(clean_sum), samples},
+          {static_cast<double>(shifted_sum / samples),
+           static_cast<double>(shifted_sum), samples}};
 }
 
 double black_scholes(const Contract &contract) {

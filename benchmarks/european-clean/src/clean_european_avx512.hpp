@@ -29,6 +29,11 @@ struct Result {
   std::uint64_t samples;
 };
 
+struct ReferencePair {
+  Result clean;
+  Result shifted;
+};
+
 class PreparedContract;
 
 bool avx512_supported();
@@ -39,6 +44,8 @@ Result price_group12(const PreparedContract &prepared);
 
 // Independent slow reference over the identical dimension-one Sobol point set.
 Result scalar_reference(const Contract &contract);
+ReferencePair high_precision_reference_pair(const Contract &contract,
+                                            std::uint64_t shift);
 double black_scholes(const Contract &contract);
 
 } // namespace clean_european
