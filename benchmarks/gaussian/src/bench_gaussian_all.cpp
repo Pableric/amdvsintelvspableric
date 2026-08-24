@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "clean_gaussian_avx512.hpp"
 #include "sobol_gaussian.h"
 
 #ifndef SDK_LIBRARY_PATH
@@ -172,6 +173,7 @@ struct Sample {
 
 struct Summary {
     std::string generator;
+    double setup_seconds = 0.0;
     double cold_seconds = 0.0;
     double warm_min_seconds = 0.0;
     double warm_median_seconds = 0.0;
@@ -182,6 +184,8 @@ struct Summary {
 
 struct Comparison {
     const Summary* sdk = nullptr;
+    const Summary* clean_cached = nullptr;
+    const Summary* clean_streaming = nullptr;
     const Summary* mkl = nullptr;
     const Summary* openrng_icdf = nullptr;
     const Summary* openrng_boxmuller2 = nullptr;
@@ -195,7 +199,7 @@ struct Comparison {
         << "  --threads N      MKL thread count to request and report (default 1)\n"
         << "  --iterations N   Warm measured iterations (default 10)\n"
         << "  --warmup N       Untimed warmup iterations before warm timing (default 3)\n"
-        << "  --mode MODE      sdk, mkl, openrng, both, or all (default all)\n"
+        << "  --mode MODE      clean, sdk, mkl, openrng, both, or all (default all)\n"
         << "  --no-ram         Skip RAM write ceiling benchmark\n"
         << "  --csv PATH       Also write CSV output\n"
         << "  --help           Show this help\n";
@@ -243,7 +247,7 @@ Options parse_options(int argc, char** argv) {
             options.warmup = parse_int(need_value("--warmup"), "--warmup");
         } else if (arg == "--mode") {
             options.mode = need_value("--mode");
-            if (options.mode != "sdk" && options.mode != "mkl" &&
+            if (options.mode != "clean" && options.mode != "sdk" && options.mode != "mkl" &&
                 options.mode != "openrng" && options.mode != "both" && options.mode != "all") {
                 throw std::runtime_error("invalid --mode: " + options.mode);
             }
@@ -409,6 +413,39 @@ Summary benchmark_sdk(float* output, uint64_t blocks, uint64_t count, int warmup
     return summarize("sdk_generate_sobol", cold, warm);
 }
 
+Summary benchmark_clean(float* output,
+                        uint64_t blocks,
+                        uint64_t count,
+                        int warmup,
+                        int iterations,
+                        clean_gaussian::StoreMode store_mode,
+                        const std::string& name) {
+    // Table and exact-tail construction is setup work, not generation work.
+    const auto setup_start = Clock::now();
+    clean_gaussian::prepare_blocks(blocks);
+    const auto setup_end = Clock::now();
+    auto generate = [&]() {
+        const int rc = clean_gaussian::generate(output, blocks, store_mode);
+        if (rc != 0) {
+            throw std::runtime_error(name + " failed with rc=" + std::to_string(rc));
+        }
+    };
+
+    const Sample cold = timed_call(output, count, generate);
+    for (int i = 0; i < warmup; ++i) {
+        generate();
+    }
+
+    std::vector<Sample> warm;
+    warm.reserve(static_cast<std::size_t>(iterations));
+    for (int i = 0; i < iterations; ++i) {
+        warm.push_back(timed_call(output, count, generate));
+    }
+    Summary summary = summarize(name, cold, warm);
+    summary.setup_seconds = std::chrono::duration<double>(setup_end - setup_start).count();
+    return summary;
+}
+
 Summary benchmark_vsl(const VslApi& api,
                       const std::string& name,
                       int sobol_brng,
@@ -560,6 +597,8 @@ const Summary* find_summary(const std::vector<Summary>& summaries, const std::st
 Comparison compare_summaries(const std::vector<Summary>& summaries) {
     Comparison comparison;
     comparison.sdk = find_summary(summaries, "sdk_generate_sobol");
+    comparison.clean_cached = find_summary(summaries, "clean_avx512_cached");
+    comparison.clean_streaming = find_summary(summaries, "clean_avx512_streaming");
     comparison.mkl = find_summary(summaries, "mkl_vsl_sobol_gaussian_icdf");
     comparison.openrng_icdf = find_summary(summaries, "openrng_sobol_gaussian_icdf");
     comparison.openrng_boxmuller2 = find_summary(summaries, "openrng_sobol_gaussian_boxmuller2");
@@ -592,6 +631,30 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
     }
 
     std::cout << "\n";
+    auto print_clean_comparison = [&](const Summary* clean, const char* label) {
+        if (clean && comparison.sdk && clean->warm_median_seconds > 0.0) {
+            const double speedup = comparison.sdk->warm_median_seconds /
+                                   clean->warm_median_seconds;
+            std::cout << label << "_vs_SDK_speedup=" << fmt_or_na(speedup, 3) << "x"
+                      << "  based_on=warm_median_time"
+                      << "  clean_gibps="
+                      << fmt_or_na(warm_median_gib_per_second(*clean, bytes))
+                      << "  sdk_gibps="
+                      << fmt_or_na(warm_median_gib_per_second(*comparison.sdk, bytes))
+                      << "\n";
+        }
+        if (clean && comparison.ram && comparison.ram->warm_median_seconds > 0.0) {
+            const double pct = 100.0 * warm_median_gib_per_second(*clean, bytes) /
+                               warm_median_gib_per_second(*comparison.ram, bytes);
+            std::cout << label << "_vs_RAM_write_ceiling=" << fmt_or_na(pct, 1) << "%"
+                      << "  ram_benchmark=AVX2_non_temporal_store_when_available"
+                      << "  ram_gibps="
+                      << fmt_or_na(warm_median_gib_per_second(*comparison.ram, bytes))
+                      << "\n";
+        }
+    };
+    print_clean_comparison(comparison.clean_cached, "CleanCached");
+    print_clean_comparison(comparison.clean_streaming, "CleanStreaming");
     if (comparison.sdk && comparison.mkl && comparison.mkl->warm_median_seconds > 0.0) {
         const double speedup = comparison.mkl->warm_median_seconds / comparison.sdk->warm_median_seconds;
         std::cout << "SDK_vs_MKL_speedup=" << fmt_or_na(speedup, 3) << "x"
@@ -628,6 +691,12 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
     }
     if (comparison.sdk) {
         const double sdk_gibps = warm_median_gib_per_second(*comparison.sdk, bytes);
+        const double clean_cached_gibps = comparison.clean_cached
+                                              ? warm_median_gib_per_second(*comparison.clean_cached, bytes)
+                                              : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_gibps = comparison.clean_streaming
+                                                 ? warm_median_gib_per_second(*comparison.clean_streaming, bytes)
+                                                 : std::numeric_limits<double>::quiet_NaN();
         const double mkl_gibps = comparison.mkl ? warm_median_gib_per_second(*comparison.mkl, bytes)
                                                 : std::numeric_limits<double>::quiet_NaN();
         const double openrng_icdf_gibps = comparison.openrng_icdf
@@ -646,7 +715,17 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                                                : std::numeric_limits<double>::quiet_NaN();
         const double sdk_vs_ram = comparison.ram ? 100.0 * sdk_gibps / ram_gibps
                                                  : std::numeric_limits<double>::quiet_NaN();
+        const double clean_cached_vs_sdk = comparison.clean_cached
+                                               ? comparison.sdk->warm_median_seconds /
+                                                     comparison.clean_cached->warm_median_seconds
+                                               : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_vs_sdk = comparison.clean_streaming
+                                                  ? comparison.sdk->warm_median_seconds /
+                                                        comparison.clean_streaming->warm_median_seconds
+                                                  : std::numeric_limits<double>::quiet_NaN();
         std::cout << "COMPARE sdk_gibps=" << fmt_or_na(sdk_gibps)
+                  << " clean_cached_gibps=" << fmt_or_na(clean_cached_gibps)
+                  << " clean_streaming_gibps=" << fmt_or_na(clean_streaming_gibps)
                   << " mkl_gibps=" << fmt_or_na(mkl_gibps)
                   << " openrng_icdf_gibps=" << fmt_or_na(openrng_icdf_gibps)
                   << " openrng_boxmuller2_gibps=" << fmt_or_na(openrng_boxmuller2_gibps)
@@ -654,6 +733,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                   << " sdk_vs_mkl_speedup=" << fmt_or_na(sdk_vs_mkl, 3)
                   << " sdk_vs_openrng_icdf_speedup=" << fmt_or_na(sdk_vs_openrng_icdf, 3)
                   << " sdk_vs_ram_write_ceiling_pct=" << fmt_or_na(sdk_vs_ram, 1)
+                  << " clean_cached_vs_sdk_speedup=" << fmt_or_na(clean_cached_vs_sdk, 3)
+                  << " clean_streaming_vs_sdk_speedup=" << fmt_or_na(clean_streaming_vs_sdk, 3)
                   << "\n";
     }
     std::cout << "\n";
@@ -667,7 +748,8 @@ void print_summary(const Summary& summary,
                    int mkl_max_threads) {
     std::cout << "generator=" << summary.generator << "\n";
     std::cout << "blocks=" << blocks << " values=" << count << " bytes_written=" << bytes << "\n";
-    std::cout << "stores_included=true checksum_outside_timing=true\n";
+    std::cout << "stores_included=true checksum_outside_timing=true"
+              << " setup_seconds=" << summary.setup_seconds << "\n";
     std::cout << "threads_requested=" << options.threads
               << " mkl_max_threads_after_set=" << mkl_max_threads
               << " sdk_thread_api=none caller_threads=1\n";
@@ -713,7 +795,7 @@ void write_csv(const std::string& path,
         throw std::runtime_error("failed to open CSV path: " + path);
     }
     out << "generator,blocks,values,bytes_written,stores_included,threads_requested,"
-        << "cold_seconds,warm_min_seconds,warm_median_seconds,warm_mean_seconds,"
+        << "setup_seconds,cold_seconds,warm_min_seconds,warm_median_seconds,warm_mean_seconds,"
         << "warm_median_values_per_s,warm_median_ns_per_value,warm_median_gib_per_s,"
         << "sdk_vs_mkl_speedup,sdk_vs_openrng_icdf_speedup,"
         << "sdk_vs_openrng_boxmuller2_speedup,sdk_vs_ram_write_ceiling_pct,"
@@ -748,6 +830,7 @@ void write_csv(const std::string& path,
             << bytes << ','
             << "true" << ','
             << options.threads << ','
+            << summary.setup_seconds << ','
             << summary.cold_seconds << ','
             << summary.warm_min_seconds << ','
             << summary.warm_median_seconds << ','
@@ -765,7 +848,7 @@ void write_csv(const std::string& path,
 }
 
 void print_environment(const Options& options, const MklApi* mkl) {
-    std::cout << "benchmark=gaussian-transform-sdk-vs-intel-oneMKL-vs-amd-openrng\n";
+    std::cout << "benchmark=clean-vs-sdk-vs-intel-oneMKL-vs-amd-openrng\n";
     std::cout << "cpu_model=" << cpu_model() << "\n";
     std::cout << "compiler=" << compiler_version() << "\n";
     std::cout << "compile_flags=" << BENCH_CXX_FLAGS << "\n";
@@ -798,6 +881,7 @@ int main(int argc, char** argv) {
         const bool run_openrng = options.mode == "openrng" || options.mode == "all";
         const bool run_sdk = options.mode == "sdk" || options.mode == "both" ||
                              options.mode == "all";
+        const bool run_clean = options.mode == "clean" || options.mode == "all";
 
         std::unique_ptr<MklApi> mkl;
         if (run_mkl) {
@@ -818,6 +902,9 @@ int main(int argc, char** argv) {
         if (options.blocks > std::numeric_limits<uint64_t>::max() / SOBOL_GAUSSIAN_BLOCK_SIZE) {
             throw std::runtime_error("--blocks is too large");
         }
+        if (run_clean && options.blocks > clean_gaussian::kMaxBlocks) {
+            throw std::runtime_error("--blocks exceeds clean generator's Sobol period");
+        }
         const uint64_t count = options.blocks * SOBOL_GAUSSIAN_BLOCK_SIZE;
         if (count > std::numeric_limits<uint64_t>::max() / sizeof(float)) {
             throw std::runtime_error("value count is too large");
@@ -831,6 +918,24 @@ int main(int argc, char** argv) {
         if (run_sdk) {
             std::fill(output, output + count, 0.0f);
             summaries.push_back(benchmark_sdk(output, options.blocks, count, options.warmup, options.iterations));
+        }
+        if (run_clean) {
+            std::fill(output, output + count, 0.0f);
+            summaries.push_back(benchmark_clean(output,
+                                                options.blocks,
+                                                count,
+                                                options.warmup,
+                                                options.iterations,
+                                                clean_gaussian::StoreMode::cached,
+                                                "clean_avx512_cached"));
+            std::fill(output, output + count, 0.0f);
+            summaries.push_back(benchmark_clean(output,
+                                                options.blocks,
+                                                count,
+                                                options.warmup,
+                                                options.iterations,
+                                                clean_gaussian::StoreMode::streaming,
+                                                "clean_avx512_streaming"));
         }
         if (run_mkl) {
             std::fill(output, output + count, 0.0f);

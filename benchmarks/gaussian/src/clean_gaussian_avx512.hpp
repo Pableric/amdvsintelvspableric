@@ -1,0 +1,29 @@
+#pragma once
+
+#include <cstdint>
+
+namespace clean_gaussian {
+
+constexpr std::uint32_t kBlockSize = 8192;
+constexpr std::uint32_t kMaxBlocks = 1U << 19;
+
+enum class StoreMode {
+    cached,
+    streaming,
+    automatic,
+};
+
+// Builds the public-mathematics interpolation tables. Call outside timing.
+void prepare();
+void prepare_blocks(std::uint64_t num_blocks);
+
+bool avx512_supported();
+
+// Generates a native block permutation of the ordinary dimension-1 Sobol set.
+// The first point is Phi^-1(0) = -infinity, as required by the unskipped set.
+int generate(float* output, std::uint64_t num_blocks, StoreMode mode);
+
+// Correctness hook: generate one block at an arbitrary public Sobol block index.
+int generate_block(float* output, std::uint32_t block_index, StoreMode mode);
+
+}  // namespace clean_gaussian

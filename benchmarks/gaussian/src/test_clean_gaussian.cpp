@@ -1,0 +1,205 @@
+#include "clean_gaussian_avx512.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <set>
+#include <stdexcept>
+
+namespace {
+
+constexpr std::uint32_t kOffsetCount = 1U << 19;
+constexpr std::uint32_t kEdgeStrata = 16;
+constexpr std::uint32_t kCentralCount =
+    clean_gaussian::kBlockSize - 2U * kEdgeStrata;
+
+std::uint32_t reverse_bits32(std::uint32_t x) {
+    x = ((x & 0x55555555U) << 1U) | ((x >> 1U) & 0x55555555U);
+    x = ((x & 0x33333333U) << 2U) | ((x >> 2U) & 0x33333333U);
+    x = ((x & 0x0f0f0f0fU) << 4U) | ((x >> 4U) & 0x0f0f0f0fU);
+    x = ((x & 0x00ff00ffU) << 8U) | ((x >> 8U) & 0x00ff00ffU);
+    return (x << 16U) | (x >> 16U);
+}
+
+std::uint32_t block_offset(std::uint32_t block) {
+    return reverse_bits32(block ^ (block >> 1U)) >> 13U;
+}
+
+double reference_quantile(double p) {
+    if (p <= 0.0) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    if (p >= 1.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    constexpr double inv_sqrt_2 = 0.707106781186547524400844362104849039;
+    double low = -9.0;
+    double high = 9.0;
+    for (int iteration = 0; iteration < 80; ++iteration) {
+        const double middle = 0.5 * (low + high);
+        const double cdf = 0.5 * std::erfc(-middle * inv_sqrt_2);
+        if (cdf < p) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    return 0.5 * (low + high);
+}
+
+std::uint32_t ordered_float_bits(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x80000000U) != 0U ? ~bits : bits | 0x80000000U;
+}
+
+std::uint32_t ulp_distance(float left, float right) {
+    const std::uint32_t a = ordered_float_bits(left);
+    const std::uint32_t b = ordered_float_bits(right);
+    return a > b ? a - b : b - a;
+}
+
+std::uint64_t hash_block(const float* values) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (std::uint32_t i = 0; i < clean_gaussian::kBlockSize; ++i) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, values + i, sizeof(bits));
+        hash ^= bits;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+}  // namespace
+
+int main() {
+    try {
+        if (!clean_gaussian::avx512_supported()) {
+            std::cout << "clean_gaussian_correctness=skipped reason=avx512_unavailable\n";
+            return 77;
+        }
+
+        void* cached_raw = nullptr;
+        void* streaming_raw = nullptr;
+        const std::size_t bytes = clean_gaussian::kBlockSize * sizeof(float);
+        if (posix_memalign(&cached_raw, 64, bytes) != 0 ||
+            posix_memalign(&streaming_raw, 64, bytes) != 0) {
+            throw std::runtime_error("posix_memalign failed");
+        }
+        auto* cached = static_cast<float*>(cached_raw);
+        auto* streaming = static_cast<float*>(streaming_raw);
+
+        const std::array<std::uint32_t, 8> blocks = {
+            0U, 1U, 2U, 3U, 5U, 7U, 10U, 31U,
+        };
+        std::set<std::uint64_t> hashes;
+        std::uint32_t maximum_ulp_away_from_zero = 0;
+        double maximum_absolute_error = 0.0;
+        std::uint32_t worst_block = 0;
+        std::uint32_t worst_position = 0;
+        float worst_actual = 0.0f;
+        float worst_reference = 0.0f;
+        std::uint64_t checked = 0;
+
+        for (const std::uint32_t block : blocks) {
+            // Verify the decomposition independently from the generator using
+            // the ordinary Sobol definition x_n = reverse_bits(gray(n)).
+            std::array<bool, clean_gaussian::kBlockSize> seen_strata{};
+            const std::uint32_t expected_offset = block_offset(block);
+            for (std::uint32_t j = 0; j < clean_gaussian::kBlockSize; ++j) {
+                const std::uint32_t n = block * clean_gaussian::kBlockSize + j;
+                const std::uint32_t bits = reverse_bits32(n ^ (n >> 1U));
+                const std::uint32_t stratum = bits >> 19U;
+                const std::uint32_t offset = bits & (kOffsetCount - 1U);
+                if (offset != expected_offset || seen_strata[stratum]) {
+                    throw std::runtime_error("Sobol block decomposition mismatch");
+                }
+                seen_strata[stratum] = true;
+            }
+            if (!std::all_of(seen_strata.begin(), seen_strata.end(),
+                             [](bool seen) { return seen; })) {
+                throw std::runtime_error("Sobol block does not cover every stratum");
+            }
+
+            if (clean_gaussian::generate_block(
+                    cached, block, clean_gaussian::StoreMode::cached) != 0 ||
+                clean_gaussian::generate_block(
+                    streaming, block, clean_gaussian::StoreMode::streaming) != 0) {
+                throw std::runtime_error("generation failed");
+            }
+            if (std::memcmp(cached, streaming, bytes) != 0) {
+                throw std::runtime_error("cached and streaming output differ");
+            }
+            if (!hashes.insert(hash_block(cached)).second) {
+                throw std::runtime_error("duplicate generated block");
+            }
+
+            const std::uint32_t offset = expected_offset;
+            const double t = static_cast<double>(offset) / static_cast<double>(kOffsetCount);
+            for (std::uint32_t position = 0; position < clean_gaussian::kBlockSize; ++position) {
+                std::uint32_t k = 0;
+                if (position < kCentralCount) {
+                    k = position + kEdgeStrata;
+                } else if (position < kCentralCount + kEdgeStrata) {
+                    k = position - kCentralCount;
+                } else {
+                    k = clean_gaussian::kBlockSize - kEdgeStrata +
+                        position - (kCentralCount + kEdgeStrata);
+                }
+                const double p = (static_cast<double>(k) + t) /
+                                 static_cast<double>(clean_gaussian::kBlockSize);
+                const float reference = static_cast<float>(reference_quantile(p));
+                const float actual = cached[position];
+                if (std::isinf(reference) || std::isinf(actual)) {
+                    if (!(std::isinf(reference) && std::isinf(actual) &&
+                          std::signbit(reference) == std::signbit(actual))) {
+                        throw std::runtime_error("infinite endpoint mismatch");
+                    }
+                } else {
+                    const std::uint32_t ulp = ulp_distance(actual, reference);
+                    if (std::abs(reference) >= 1.0e-4f) {
+                        maximum_ulp_away_from_zero =
+                            std::max(maximum_ulp_away_from_zero, ulp);
+                    }
+                    const double absolute_error =
+                        std::abs(static_cast<double>(actual) - reference);
+                    if (absolute_error > maximum_absolute_error) {
+                        maximum_absolute_error = absolute_error;
+                        worst_block = block;
+                        worst_position = position;
+                        worst_actual = actual;
+                        worst_reference = reference;
+                    }
+                }
+                ++checked;
+            }
+        }
+
+        std::cout << std::setprecision(10)
+                  << "clean_gaussian_correctness=pass"
+                  << " blocks=" << blocks.size()
+                  << " values_checked=" << checked
+                  << " unique_block_hashes=" << hashes.size()
+                  << " max_ulp_abs_ge_1e-4=" << maximum_ulp_away_from_zero
+                  << " max_abs_error=" << maximum_absolute_error
+                  << " worst_block=" << worst_block
+                  << " worst_position=" << worst_position
+                  << " worst_actual=" << worst_actual
+                  << " worst_reference=" << worst_reference << "\n";
+
+        std::free(cached_raw);
+        std::free(streaming_raw);
+        return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7
+                   ? 0
+                   : 1;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << "\n";
+        return 1;
+    }
+}

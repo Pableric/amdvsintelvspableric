@@ -5,11 +5,12 @@
 
 ## Gaussian comparison on AVX-512
 
-`benchmarks/gaussian` compares Pableric's dimension-1 f32 Sobol Gaussian SDK
-against the matching Intel oneMKL Sobol + Gaussian ICDF path and AMD OpenRNG's
-Sobol + Gaussian ICDF path. AMD's optimized two-dimensional Box-Muller 2 path
-is also measured but labelled separately because it is not the same
-coordinatewise dimension-1 transform.
+`benchmarks/gaussian` compares an independent clean-room AVX-512 implementation
+and Pableric's dimension-1 f32 Sobol Gaussian SDK against the matching Intel
+oneMKL and AMD OpenRNG Sobol + Gaussian ICDF paths. The independent generator
+has cached-store and streaming-store kernels. AMD's optimized two-dimensional
+Box-Muller 2 path is also measured but labelled separately because it is not
+the same coordinatewise dimension-1 transform.
 
 The Pableric kernel requires AVX-512, so headline results must be collected on
 the AWS AVX-512 machine. See `benchmarks/gaussian/README.md` for the exact build

@@ -1,7 +1,9 @@
 # Gaussian SDK vs oneMKL vs AMD OpenRNG
 
-This benchmark measures three single-threaded `float` Gaussian generators:
+This benchmark measures five single-threaded `float` Gaussian paths:
 
+- Independent clean-room AVX-512 Sobol Gaussian, cached stores
+- Independent clean-room AVX-512 Sobol Gaussian, streaming stores
 - Pableric `generate_sobol` (dimension 1, native 8192-value blocks, AVX-512)
 - Intel oneMKL Sobol + Gaussian ICDF (dimension 1)
 - AMD OpenRNG Sobol + Gaussian ICDF (dimension 1)
@@ -14,6 +16,26 @@ as an apples-to-apples SDK comparison.
 The timed region includes output stores and excludes checksums. Intel and AMD
 are loaded through separate `dlopen` handles because both libraries export the
 same VSL symbol names but assign different numeric IDs to the Sobol BRNG.
+
+## Independent AVX-512 design
+
+`clean_avx512_cached` and `clean_avx512_streaming` are based only on the public
+dimension-1 Sobol definition and the public normal CDF. They do not use AMD
+OpenRNG as a base, and no implementation details were taken from or recovered
+from Pableric's binary.
+
+For an 8192-value block, ordinary dimension-1 Sobol places exactly one point in
+each of 8192 equal strata. The block contributes one shared 19-bit offset. The
+hot loop broadcasts that offset, evaluates precomputed cubic Hermite
+coefficients with three AVX-512 FMAs, and writes 16 f32 Gaussian values at a
+time. The numerically sensitive outer 16 strata on each side are prepared with
+a high-accuracy scalar inverse CDF outside the generation timer. The reported
+`setup_seconds` makes that one-time cost visible.
+
+Output is a native permutation within each block, not the original index order.
+The cached path is intended for output that remains cache-resident; the
+streaming path uses non-temporal stores for large output. Both produce
+bit-identical values.
 
 ## Requirements
 
@@ -79,9 +101,11 @@ taskset -c 2 ./benchmarks/gaussian/build/bench_gaussian_all \
   --mode all --csv gaussian-100m.csv
 ```
 
-The fair headline comparison is:
+The directly comparable coordinatewise-ICDF rows are:
 
 ```text
+clean_avx512_cached
+clean_avx512_streaming
 sdk_generate_sobol
 mkl_vsl_sobol_gaussian_icdf
 openrng_sobol_gaussian_icdf
@@ -117,3 +141,9 @@ ctest --test-dir benchmarks/gaussian/build --output-on-failure
 
 The SDK path was smoke-tested under Intel SDE's Skylake-X model. SDE timings are
 emulation timings and must never be reported as performance results.
+
+The clean generator correctness test checks the Sobol/Gray-code decomposition,
+all 8192 strata in eight non-adjacent blocks, block uniqueness, cached/streaming
+bit identity, infinities at the unskipped endpoint, and f32 error against an
+independent bisection reference. It is skipped automatically on hosts without
+AVX-512 and can be run through Intel SDE during development.

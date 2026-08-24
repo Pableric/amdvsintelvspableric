@@ -57,13 +57,14 @@ endif()
 if(AOCL_ROOT)
   find_file(AOCL_LIBM_LIBRARY
     NAMES libalm.so
-    PATHS "${AOCL_ROOT}/lib" "${AOCL_ROOT}/lib64"
+    PATHS "${AOCL_ROOT}/lib" "${AOCL_ROOT}/lib64" "${AOCL_ROOT}/lib_LP64"
     NO_DEFAULT_PATH)
 endif()
 if(NOT AOCL_LIBM_LIBRARY)
   message(FATAL_ERROR
     "AMD OpenRNG's optimized build requires libalm.so. Set AOCL_ROOT to the matching AOCL install.")
 endif()
+get_filename_component(AOCL_LIBM_DIR "${AOCL_LIBM_LIBRARY}" DIRECTORY)
 
 find_program(READELF_EXECUTABLE readelf)
 function(read_build_id library output_variable)
@@ -90,13 +91,15 @@ set(CONFIG_CXX_FLAGS "${CMAKE_CXX_FLAGS_${BUILD_TYPE_UPPER}}")
 string(STRIP "${CMAKE_CXX_FLAGS} ${CONFIG_CXX_FLAGS} -O3 -Wall -Wextra -Wpedantic"
   REPORTED_CXX_FLAGS)
 
-add_executable(bench_gaussian_all src/bench_gaussian_all.cpp)
+add_executable(bench_gaussian_all
+  src/bench_gaussian_all.cpp
+  src/clean_gaussian_avx512.cpp)
 target_include_directories(bench_gaussian_all PRIVATE "${SDK_INCLUDE_DIR}")
 target_link_libraries(bench_gaussian_all PRIVATE "${SDK_LIBRARY}" dl pthread m)
 target_compile_options(bench_gaussian_all PRIVATE -O3 -Wall -Wextra -Wpedantic)
 set_target_properties(bench_gaussian_all PROPERTIES
-  BUILD_RPATH "${SDK_ROOT}/lib;${AOCL_ROOT}/lib;${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64"
-  INSTALL_RPATH "${SDK_ROOT}/lib;${AOCL_ROOT}/lib;${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64")
+  BUILD_RPATH "${SDK_ROOT}/lib;${AOCL_LIBM_DIR};${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64"
+  INSTALL_RPATH "${SDK_ROOT}/lib;${AOCL_LIBM_DIR};${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64")
 
 target_compile_definitions(bench_gaussian_all PRIVATE
   SDK_LIBRARY_PATH="${SDK_LIBRARY}"
@@ -112,6 +115,13 @@ target_compile_definitions(bench_gaussian_all PRIVATE
   BENCH_LINK_LIBS="libsobol_gaussian.so,dynamic-libmkl_rt.so,dynamic-libopenrng.so")
 
 enable_testing()
+add_executable(test_clean_gaussian
+  src/test_clean_gaussian.cpp
+  src/clean_gaussian_avx512.cpp)
+target_compile_options(test_clean_gaussian PRIVATE -O3 -Wall -Wextra -Wpedantic)
+target_link_libraries(test_clean_gaussian PRIVATE pthread m)
+add_test(NAME clean_gaussian_correctness COMMAND test_clean_gaussian)
+set_tests_properties(clean_gaussian_correctness PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME black_box_boundary
   COMMAND "${CMAKE_CURRENT_LIST_DIR}/scripts/check_black_box_boundary.sh" "${CMAKE_CURRENT_LIST_DIR}")
 add_test(NAME smoke_mkl
@@ -119,4 +129,4 @@ add_test(NAME smoke_mkl
 add_test(NAME smoke_openrng
   COMMAND bench_gaussian_all --blocks 1 --iterations 2 --warmup 1 --mode openrng --no-ram)
 set_tests_properties(smoke_openrng PROPERTIES
-  ENVIRONMENT "LD_LIBRARY_PATH=${AOCL_ROOT}/lib")
+  ENVIRONMENT "LD_LIBRARY_PATH=${AOCL_LIBM_DIR}")
