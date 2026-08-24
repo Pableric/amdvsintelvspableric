@@ -35,9 +35,12 @@ alignas(64) std::array<float, kBlockSize> g_q1{};
 alignas(64) std::array<float, kBlockSize> g_q2{};
 std::vector<float> g_edge_values;
 std::vector<float> g_quadratic_edge_values;
-std::once_flag g_prepare_once;
-std::mutex g_tail_mutex;
-std::atomic<std::uint32_t> g_prepared_blocks{0};
+std::once_flag g_cubic_prepare_once;
+std::once_flag g_quadratic_prepare_once;
+std::mutex g_cubic_tail_mutex;
+std::mutex g_quadratic_tail_mutex;
+std::atomic<std::uint32_t> g_prepared_cubic_blocks{0};
+std::atomic<std::uint32_t> g_prepared_quadratic_blocks{0};
 
 double inverse_normal(double p) {
     if (p <= 0.0) {
@@ -113,7 +116,20 @@ std::uint32_t block_offset(std::uint32_t block_index) {
     return reverse_bits32(gray) >> 13U;
 }
 
-void prepare_tables() {
+void fill_cubic_edges(std::uint32_t block, float* edges) {
+    const double t = static_cast<double>(block_offset(block)) /
+                     static_cast<double>(kOffsetCount);
+    for (std::uint32_t k = 0; k < kEdgeStrata; ++k) {
+        const double lower_p = (static_cast<double>(k) + t) * kInvBlockSize;
+        const double upper_p =
+            (static_cast<double>(kBlockSize - kEdgeStrata + k) + t) *
+            kInvBlockSize;
+        edges[k] = static_cast<float>(inverse_normal(lower_p));
+        edges[kEdgeStrata + k] = static_cast<float>(inverse_normal(upper_p));
+    }
+}
+
+void prepare_cubic_table() {
     // Native table order contains only the smooth central strata. Exact edge
     // values are prepared per block outside the timed generation call.
     for (std::uint32_t position = 0; position < kCentralCount; ++position) {
@@ -132,6 +148,9 @@ void prepare_tables() {
         g_c3[position] = static_cast<float>(-2.0 * delta + m0 + m1);
     }
 
+}
+
+void prepare_quadratic_table() {
     // Three Chebyshev nodes give a near-minimax quadratic on each smooth
     // stratum. Convert the centered polynomial to Horner form in t.
     constexpr double node = 0.0669872981077806766;
@@ -168,7 +187,10 @@ __m512 evaluate_vector(std::uint32_t position, __m512 t) {
 }
 
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
-void generate_block_kernel(float* output, std::uint32_t block_index, bool streaming) {
+void generate_block_kernel(float* output,
+                           std::uint32_t block_index,
+                           bool streaming,
+                           const float* supplied_edges = nullptr) {
     const std::uint32_t offset = block_offset(block_index);
     const __m512 t = _mm512_set1_ps(static_cast<float>(offset) * kInvOffsetCountF);
 
@@ -182,8 +204,11 @@ void generate_block_kernel(float* output, std::uint32_t block_index, bool stream
         }
     }
 
-    const float* edges =
-        g_edge_values.data() + static_cast<std::uint64_t>(block_index) * kEdgeValuesPerBlock;
+    const float* edges = supplied_edges != nullptr
+                             ? supplied_edges
+                             : g_edge_values.data() +
+                                   static_cast<std::uint64_t>(block_index) *
+                                       kEdgeValuesPerBlock;
     const __m512 lower = _mm512_loadu_ps(edges);
     const __m512 upper = _mm512_loadu_ps(edges + kEdgeStrata);
     if (streaming) {
@@ -454,10 +479,45 @@ int generate_quadratic_interleaved_kernel(float* output,
     return 0;
 }
 
+void prepare_quadratic_blocks_impl(std::uint64_t num_blocks) {
+    std::call_once(g_quadratic_prepare_once, prepare_quadratic_table);
+    if (g_prepared_quadratic_blocks.load(std::memory_order_acquire) >= num_blocks) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_quadratic_tail_mutex);
+    const std::uint32_t first_block =
+        g_prepared_quadratic_blocks.load(std::memory_order_relaxed);
+    if (first_block >= num_blocks) {
+        return;
+    }
+    g_quadratic_edge_values.resize(static_cast<std::size_t>(num_blocks) *
+                                   kQuadraticEdgeValuesPerBlock);
+    for (std::uint32_t block = first_block;
+         block < static_cast<std::uint32_t>(num_blocks);
+         ++block) {
+        const double t = static_cast<double>(block_offset(block)) /
+                         static_cast<double>(kOffsetCount);
+        float* edges = g_quadratic_edge_values.data() +
+                       static_cast<std::uint64_t>(block) *
+                           kQuadraticEdgeValuesPerBlock;
+        for (std::uint32_t k = 0; k < kQuadraticEdgeStrata; ++k) {
+            const double lower_p = (static_cast<double>(k) + t) * kInvBlockSize;
+            const double upper_p =
+                (static_cast<double>(kBlockSize - kQuadraticEdgeStrata + k) + t) *
+                kInvBlockSize;
+            edges[k] = static_cast<float>(inverse_normal(lower_p));
+            edges[kQuadraticEdgeStrata + k] =
+                static_cast<float>(inverse_normal(upper_p));
+        }
+    }
+    g_prepared_quadratic_blocks.store(static_cast<std::uint32_t>(num_blocks),
+                                      std::memory_order_release);
+}
+
 }  // namespace
 
 void prepare() {
-    std::call_once(g_prepare_once, prepare_tables);
+    std::call_once(g_cubic_prepare_once, prepare_cubic_table);
 }
 
 void prepare_blocks(std::uint64_t num_blocks) {
@@ -465,46 +525,32 @@ void prepare_blocks(std::uint64_t num_blocks) {
         return;
     }
     prepare();
-    if (g_prepared_blocks.load(std::memory_order_acquire) >= num_blocks) {
+    if (g_prepared_cubic_blocks.load(std::memory_order_acquire) >= num_blocks) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_tail_mutex);
-    const std::uint32_t first_block = g_prepared_blocks.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_cubic_tail_mutex);
+    const std::uint32_t first_block =
+        g_prepared_cubic_blocks.load(std::memory_order_relaxed);
     if (first_block >= num_blocks) {
         return;
     }
     g_edge_values.resize(static_cast<std::size_t>(num_blocks) * kEdgeValuesPerBlock);
-    g_quadratic_edge_values.resize(static_cast<std::size_t>(num_blocks) *
-                                   kQuadraticEdgeValuesPerBlock);
     for (std::uint32_t block = first_block;
          block < static_cast<std::uint32_t>(num_blocks);
          ++block) {
-        const std::uint32_t offset = block_offset(block);
-        const double t = static_cast<double>(offset) / static_cast<double>(kOffsetCount);
         float* edges = g_edge_values.data() +
                        static_cast<std::uint64_t>(block) * kEdgeValuesPerBlock;
-        for (std::uint32_t k = 0; k < kEdgeStrata; ++k) {
-            const double lower_p = (static_cast<double>(k) + t) * kInvBlockSize;
-            const double upper_p =
-                (static_cast<double>(kBlockSize - kEdgeStrata + k) + t) * kInvBlockSize;
-            edges[k] = static_cast<float>(inverse_normal(lower_p));
-            edges[kEdgeStrata + k] = static_cast<float>(inverse_normal(upper_p));
-        }
-        float* quadratic_edges = g_quadratic_edge_values.data() +
-                                 static_cast<std::uint64_t>(block) *
-                                     kQuadraticEdgeValuesPerBlock;
-        for (std::uint32_t k = 0; k < kQuadraticEdgeStrata; ++k) {
-            const double lower_p = (static_cast<double>(k) + t) * kInvBlockSize;
-            const double upper_p =
-                (static_cast<double>(kBlockSize - kQuadraticEdgeStrata + k) + t) *
-                kInvBlockSize;
-            quadratic_edges[k] = static_cast<float>(inverse_normal(lower_p));
-            quadratic_edges[kQuadraticEdgeStrata + k] =
-                static_cast<float>(inverse_normal(upper_p));
-        }
+        fill_cubic_edges(block, edges);
     }
-    g_prepared_blocks.store(static_cast<std::uint32_t>(num_blocks),
-                            std::memory_order_release);
+    g_prepared_cubic_blocks.store(static_cast<std::uint32_t>(num_blocks),
+                                  std::memory_order_release);
+}
+
+void prepare_quadratic_blocks(std::uint64_t num_blocks) {
+    if (num_blocks == 0 || num_blocks > kMaxBlocks) {
+        return;
+    }
+    prepare_quadratic_blocks_impl(num_blocks);
 }
 
 bool avx512_supported() {
@@ -600,7 +646,7 @@ int generate_quadratic_interleaved24(float* output,
         (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {
         return -1;
     }
-    prepare_blocks(num_blocks);
+    prepare_quadratic_blocks(num_blocks);
     const std::uint64_t bytes =
         num_blocks * static_cast<std::uint64_t>(kBlockSize) * sizeof(float);
     const bool streaming = mode == StoreMode::streaming ||
@@ -616,9 +662,11 @@ int generate_block(float* output, std::uint32_t block_index, StoreMode mode) {
         (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {
         return -1;
     }
-    prepare_blocks(static_cast<std::uint64_t>(block_index) + 1U);
+    prepare();
+    alignas(64) std::array<float, kEdgeValuesPerBlock> edges{};
+    fill_cubic_edges(block_index, edges.data());
     const bool streaming = mode == StoreMode::streaming;
-    generate_block_kernel(output, block_index, streaming);
+    generate_block_kernel(output, block_index, streaming, edges.data());
     if (streaming) {
         _mm_sfence();
     }

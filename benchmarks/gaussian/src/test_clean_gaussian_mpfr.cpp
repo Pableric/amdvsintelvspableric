@@ -32,6 +32,15 @@ std::uint32_t block_offset(std::uint32_t block) {
     return reverse_bits32(block ^ (block >> 1U)) >> 13U;
 }
 
+std::uint32_t block_for_offset(std::uint32_t offset) {
+    std::uint32_t gray = reverse_bits32(offset) >> 13U;
+    std::uint32_t block = 0;
+    for (; gray != 0U; gray >>= 1U) {
+        block ^= gray;
+    }
+    return block;
+}
+
 double double_seed(double p) {
     if (p <= 0.0) {
         return -std::numeric_limits<double>::infinity();
@@ -139,6 +148,21 @@ std::uint64_t output_index(std::uint32_t block, std::uint32_t stratum) {
                               (clean_gaussian::kBlockSize - kEdgeStrata));
 }
 
+std::uint32_t cubic_output_index(std::uint32_t stratum) {
+    constexpr std::uint32_t cubic_edge_strata = 16;
+    constexpr std::uint32_t cubic_central_count =
+        clean_gaussian::kBlockSize - 2U * cubic_edge_strata;
+    if (stratum >= cubic_edge_strata &&
+        stratum < clean_gaussian::kBlockSize - cubic_edge_strata) {
+        return stratum - cubic_edge_strata;
+    }
+    return cubic_central_count +
+           (stratum < cubic_edge_strata
+                ? stratum
+                : cubic_edge_strata + stratum -
+                      (clean_gaussian::kBlockSize - cubic_edge_strata));
+}
+
 }  // namespace
 
 int main() {
@@ -210,13 +234,11 @@ int main() {
         }
     }
 
-    std::free(raw);
+    const bool quadratic_pass = maximum_ulp_away_from_zero <= 2U &&
+                                maximum_absolute_error <= 3.0e-7;
     std::cout << std::setprecision(10)
-              << "clean_gaussian_mpfr="
-              << (maximum_ulp_away_from_zero <= 2U &&
-                          maximum_absolute_error <= 3.0e-7
-                      ? "pass"
-                      : "fail")
+              << "clean_gaussian_quadratic_mpfr="
+              << (quadratic_pass ? "pass" : "fail")
               << " precision_bits=256"
               << " values_checked=" << checked
               << " max_ulp_abs_ge_1e-4=" << maximum_ulp_away_from_zero
@@ -225,7 +247,99 @@ int main() {
               << " worst_stratum=" << worst_stratum
               << " worst_actual=" << worst_actual
               << " worst_reference=" << worst_reference << '\n';
-    return maximum_ulp_away_from_zero <= 2U && maximum_absolute_error <= 3.0e-7
-               ? 0
-               : 1;
+
+    // Audit the winning cubic at exact integer probabilities. These offsets
+    // explicitly include j=0, 1, 2, 2^32-2, and 2^32-1, the midpoint, and
+    // both immediate neighbors of the midpoint and maximum 19-bit offsets.
+    const std::vector<std::uint32_t> offsets = {
+        0U,
+        1U,
+        2U,
+        3U,
+        15U,
+        16U,
+        17U,
+        (kOffsetCount / 2U) - 2U,
+        (kOffsetCount / 2U) - 1U,
+        kOffsetCount / 2U,
+        (kOffsetCount / 2U) + 1U,
+        0x12345U,
+        0x54321U,
+        kOffsetCount - 3U,
+        kOffsetCount - 2U,
+        kOffsetCount - 1U,
+    };
+    std::vector<std::uint32_t> cubic_strata;
+    for (std::uint32_t k = 0; k < 48U; ++k) {
+        cubic_strata.push_back(k);
+        cubic_strata.push_back(clean_gaussian::kBlockSize - 1U - k);
+    }
+    for (std::uint32_t k = 48U; k < clean_gaussian::kBlockSize - 48U; k += 97U) {
+        cubic_strata.push_back(k);
+    }
+    cubic_strata.insert(cubic_strata.end(), {4094U, 4095U, 4096U, 4097U});
+    std::sort(cubic_strata.begin(), cubic_strata.end());
+    cubic_strata.erase(std::unique(cubic_strata.begin(), cubic_strata.end()),
+                       cubic_strata.end());
+
+    std::uint32_t cubic_maximum_ulp_away_from_zero = 0;
+    double cubic_maximum_absolute_error = 0.0;
+    std::uint32_t cubic_worst_offset = 0;
+    std::uint32_t cubic_worst_stratum = 0;
+    float cubic_worst_actual = 0.0f;
+    float cubic_worst_reference = 0.0f;
+    std::uint64_t cubic_checked = 0;
+    for (const std::uint32_t offset : offsets) {
+        const std::uint32_t block = block_for_offset(offset);
+        if (block_offset(block) != offset ||
+            clean_gaussian::generate_block(
+                output, block, clean_gaussian::StoreMode::cached) != 0) {
+            std::free(raw);
+            throw std::runtime_error("cubic extreme-offset generation failed");
+        }
+        for (const std::uint32_t stratum : cubic_strata) {
+            const float reference = mpfr_quantile(stratum, offset);
+            const float actual = output[cubic_output_index(stratum)];
+            if (std::isinf(reference) || std::isinf(actual)) {
+                if (!(std::isinf(reference) && std::isinf(actual) &&
+                      std::signbit(reference) == std::signbit(actual))) {
+                    std::free(raw);
+                    throw std::runtime_error("cubic MPFR endpoint mismatch");
+                }
+            } else {
+                const std::uint32_t ulp = ulp_distance(actual, reference);
+                if (std::abs(reference) >= 1.0e-4f) {
+                    cubic_maximum_ulp_away_from_zero =
+                        std::max(cubic_maximum_ulp_away_from_zero, ulp);
+                }
+                const double absolute_error =
+                    std::abs(static_cast<double>(actual) - reference);
+                if (absolute_error > cubic_maximum_absolute_error) {
+                    cubic_maximum_absolute_error = absolute_error;
+                    cubic_worst_offset = offset;
+                    cubic_worst_stratum = stratum;
+                    cubic_worst_actual = actual;
+                    cubic_worst_reference = reference;
+                }
+            }
+            ++cubic_checked;
+        }
+    }
+
+    std::free(raw);
+    const bool cubic_pass = cubic_maximum_ulp_away_from_zero <= 2U &&
+                            cubic_maximum_absolute_error <= 3.0e-7;
+    std::cout << std::setprecision(10)
+              << "clean_gaussian_cubic_mpfr=" << (cubic_pass ? "pass" : "fail")
+              << " precision_bits=256"
+              << " exact_integer_probability=true"
+              << " offsets_checked=" << offsets.size()
+              << " values_checked=" << cubic_checked
+              << " max_ulp_abs_ge_1e-4=" << cubic_maximum_ulp_away_from_zero
+              << " max_abs_error=" << cubic_maximum_absolute_error
+              << " worst_offset=" << cubic_worst_offset
+              << " worst_stratum=" << cubic_worst_stratum
+              << " worst_actual=" << cubic_worst_actual
+              << " worst_reference=" << cubic_worst_reference << '\n';
+    return quadratic_pass && cubic_pass ? 0 : 1;
 }

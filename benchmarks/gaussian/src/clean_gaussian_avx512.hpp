@@ -16,6 +16,7 @@ enum class StoreMode {
 // Builds the public-mathematics interpolation tables. Call outside timing.
 void prepare();
 void prepare_blocks(std::uint64_t num_blocks);
+void prepare_quadratic_blocks(std::uint64_t num_blocks);
 
 bool avx512_supported();
 

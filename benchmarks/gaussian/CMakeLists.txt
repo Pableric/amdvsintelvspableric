@@ -14,7 +14,7 @@ set(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../third_party/pableric-gaussian"
 set(SDK_INCLUDE_DIR "${SDK_ROOT}/include")
 set(SDK_LIBRARY "${SDK_ROOT}/lib/libsobol_gaussian.so")
 
-if(NOT EXISTS "${SDK_INCLUDE_DIR}/sobol_gaussian.h" OR NOT EXISTS "${SDK_LIBRARY}")
+if(NOT EXISTS "${SDK_INCLUDE_DIR}/sobol.h" OR NOT EXISTS "${SDK_LIBRARY}")
   message(FATAL_ERROR "Missing Gaussian SDK header or shared library under SDK_ROOT=${SDK_ROOT}")
 endif()
 
@@ -101,6 +101,16 @@ set_target_properties(bench_gaussian_all PROPERTIES
   BUILD_RPATH "${SDK_ROOT}/lib;${AOCL_LIBM_DIR};${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64"
   INSTALL_RPATH "${SDK_ROOT}/lib;${AOCL_LIBM_DIR};${MKL_ROOT}/lib;${MKL_ROOT}/lib/intel64")
 
+add_executable(bench_gaussian_controlled
+  src/bench_gaussian_controlled.cpp
+  src/clean_gaussian_avx512.cpp)
+target_include_directories(bench_gaussian_controlled PRIVATE "${SDK_INCLUDE_DIR}")
+target_link_libraries(bench_gaussian_controlled PRIVATE "${SDK_LIBRARY}" pthread m)
+target_compile_options(bench_gaussian_controlled PRIVATE -O3 -Wall -Wextra -Wpedantic)
+set_target_properties(bench_gaussian_controlled PROPERTIES
+  BUILD_RPATH "${SDK_ROOT}/lib"
+  INSTALL_RPATH "${SDK_ROOT}/lib")
+
 target_compile_definitions(bench_gaussian_all PRIVATE
   SDK_LIBRARY_PATH="${SDK_LIBRARY}"
   SDK_BUILD_ID="${SDK_BUILD_ID}"
@@ -122,6 +132,14 @@ target_compile_options(test_clean_gaussian PRIVATE -O3 -Wall -Wextra -Wpedantic)
 target_link_libraries(test_clean_gaussian PRIVATE pthread m)
 add_test(NAME clean_gaussian_correctness COMMAND test_clean_gaussian)
 set_tests_properties(clean_gaussian_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(test_sdk_contract src/test_sdk_contract.cpp)
+target_include_directories(test_sdk_contract PRIVATE "${SDK_INCLUDE_DIR}")
+target_compile_options(test_sdk_contract PRIVATE -O3 -Wall -Wextra -Wpedantic)
+target_link_libraries(test_sdk_contract PRIVATE "${SDK_LIBRARY}" m)
+set_target_properties(test_sdk_contract PROPERTIES BUILD_RPATH "${SDK_ROOT}/lib")
+add_test(NAME sdk_contract COMMAND test_sdk_contract)
+set_tests_properties(sdk_contract PROPERTIES SKIP_RETURN_CODE 77)
 
 find_path(MPFR_INCLUDE_DIR mpfr.h)
 find_library(MPFR_LIBRARY NAMES mpfr)

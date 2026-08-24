@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "clean_gaussian_avx512.hpp"
-#include "sobol_gaussian.h"
+extern "C" {
+#include "sobol.h"
+}
 
 #ifndef SDK_LIBRARY_PATH
 #define SDK_LIBRARY_PATH "unknown"
@@ -400,6 +402,7 @@ Summary benchmark_sdk(float* output, uint64_t blocks, uint64_t count, int warmup
         if (rc != 0) {
             throw std::runtime_error("generate_sobol failed with rc=" + std::to_string(rc));
         }
+        _mm_sfence();
     });
 
     for (int i = 0; i < warmup; ++i) {
@@ -407,6 +410,7 @@ Summary benchmark_sdk(float* output, uint64_t blocks, uint64_t count, int warmup
         if (rc != 0) {
             throw std::runtime_error("generate_sobol warmup failed with rc=" + std::to_string(rc));
         }
+        _mm_sfence();
     }
 
     std::vector<Sample> warm;
@@ -417,6 +421,7 @@ Summary benchmark_sdk(float* output, uint64_t blocks, uint64_t count, int warmup
             if (rc != 0) {
                 throw std::runtime_error("generate_sobol failed with rc=" + std::to_string(rc));
             }
+            _mm_sfence();
         }));
     }
     return summarize("sdk_generate_sobol", cold, warm);
@@ -434,7 +439,11 @@ Summary benchmark_clean(float* output,
                         CleanGenerateFn generator = clean_gaussian::generate) {
     // Table and exact-tail construction is setup work, not generation work.
     const auto setup_start = Clock::now();
-    clean_gaussian::prepare_blocks(blocks);
+    if (generator == clean_gaussian::generate_quadratic_interleaved24) {
+        clean_gaussian::prepare_quadratic_blocks(blocks);
+    } else {
+        clean_gaussian::prepare_blocks(blocks);
+    }
     const auto setup_end = Clock::now();
     auto generate = [&]() {
         const int rc = generator(output, blocks, store_mode);
@@ -985,13 +994,13 @@ int main(int argc, char** argv) {
             openrng = std::make_unique<OpenRngApi>();
         }
 
-        if (options.blocks > std::numeric_limits<uint64_t>::max() / SOBOL_GAUSSIAN_BLOCK_SIZE) {
+        if (options.blocks > std::numeric_limits<uint64_t>::max() / SOBOL_BLOCK_SIZE) {
             throw std::runtime_error("--blocks is too large");
         }
-        if (run_clean && options.blocks > clean_gaussian::kMaxBlocks) {
-            throw std::runtime_error("--blocks exceeds clean generator's Sobol period");
+        if ((run_clean || run_sdk) && options.blocks > clean_gaussian::kMaxBlocks) {
+            throw std::runtime_error("--blocks exceeds the dimension-1 Sobol period");
         }
-        const uint64_t count = options.blocks * SOBOL_GAUSSIAN_BLOCK_SIZE;
+        const uint64_t count = options.blocks * SOBOL_BLOCK_SIZE;
         if (count > std::numeric_limits<uint64_t>::max() / sizeof(float)) {
             throw std::runtime_error("value count is too large");
         }

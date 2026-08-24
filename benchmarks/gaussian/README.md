@@ -17,7 +17,9 @@ It also reports AMD OpenRNG's optimized AVX2 Box-Muller 2 path using a
 but it is not a coordinatewise dimension-1 ICDF result and must not be presented
 as an apples-to-apples SDK comparison.
 
-The timed region includes output stores and excludes checksums. Intel and AMD
+The timed region includes output stores and excludes checksums. Every SDK call
+is followed by `_mm_sfence()` inside the timed region because the supplied
+assembly returns without fencing its non-temporal stores. Intel and AMD
 are loaded through separate `dlopen` handles because both libraries export the
 same VSL symbol names but assign different numeric IDs to the Sobol BRNG.
 
@@ -110,6 +112,64 @@ Start with a smoke test:
   --blocks 1 --warmup 1 --iterations 2 --mode all --no-ram
 ```
 
+The showdown is an exploratory throughput view. Use the controlled harness
+below for claims involving the SDK: it provides balanced ordering, completed
+store timing, raw observations, confidence intervals, and first-call costs.
+
+## Controlled Pableric comparison
+
+The authenticated SDK artifact provides production baseline and dynamic
+functions plus benchmark-only steady entry points. The controlled harness uses
+one 64-byte-aligned, first-touched allocation for both sides of each repeated
+comparison and executes `_mm_sfence()` before stopping every timer.
+
+Install `numactl`, build, and run:
+
+```sh
+sudo apt install numactl
+
+BLOCKS=12207 WARMUP=3 QUARTETS=15 FRESH_QUARTETS=7 \
+  ./benchmarks/gaussian/scripts/run_controlled.sh | tee gaussian-controlled-raw.txt
+
+python3 ./benchmarks/gaussian/scripts/analyze_controlled.py \
+  < gaussian-controlled-raw.txt
+```
+
+The script chooses the first CPU allowed by the current cgroup and binds both
+execution and allocation to that CPU's NUMA node. Override its choice with
+`CPU_ID=N NUMA_NODE=N` when required.
+
+It reports three semantic levels:
+
+1. `clean_interleaved24` against the SDK's steady baseline and dynamic entry
+   points: permutation-insensitive reusable-kernel throughput.
+2. `clean_block_streaming` against the production baseline and dynamic entry
+   points: stable contiguous public blocks. The internal permutations remain
+   different and are explicitly not described as identical layouts.
+3. Fresh-process production calls: clean table construction plus B24 generation
+   versus each SDK's first invocation, including natural code/table page faults.
+   Allocation and first-touch remain outside the timer for every implementation.
+
+The SDK exposes non-temporal stores only. Accordingly, controlled cross-library
+rows are NT-versus-NT; no cached SDK result is fabricated. The clean cached row
+remains available separately in `bench_gaussian_all` as a consumer-policy study.
+
+Repeated trials alternate `ABBA`, then `BAAB`, and emit every sample as a `RAW`
+record. Summaries use per-quartet time ratios and a deterministic 10,000-resample
+bootstrap confidence interval for their median. Fresh-process observations are
+preceded by `FRESH_ORDER` records and summarized by `analyze_controlled.py`.
+
+When Linux permits `perf_event_open`, each raw observation also contains cycles,
+instructions, IPC, cache misses, branches, and branch misses. A value of `-1`
+means the host's performance-counter policy denied access. Model-specific
+Sapphire Rapids memory-controller counters require a separate privileged
+`perf stat` collection and are not inferred from portable cache events.
+
+The supplied SDK binary reports GCC 16.2.1, whereas the initial AWS harness was
+built with GCC 15.2.0. Rebuilding the closed implementation with the harness
+toolchain requires its owner to provide or build a matching binary; the harness
+cannot perform that rebuild from the evaluation artifact alone.
+
 Then run block-aligned sizes close to 64K, 128K, 1M, 10M, and 100M values:
 
 ```sh
@@ -190,5 +250,9 @@ all 8192 strata in eight non-adjacent blocks, block uniqueness, cached/streaming
 bit identity, infinities at the unskipped endpoint, and f32 error against an
 independent bisection reference. It is skipped automatically on hosts without
 AVX-512 and can be run through Intel SDE during development. When MPFR and GMP
-headers are installed, `clean_gaussian_mpfr` additionally checks representative
-central, boundary, and tail values against a 256-bit normal-quantile oracle.
+headers are installed, `clean_gaussian_mpfr` additionally constructs each
+probability from its exact integer numerator at 256-bit precision. It audits the
+winning cubic at sixteen deliberately extreme 19-bit offsets, explicitly
+including the inputs whose complete numerators are 0, 1, 2, `2^32-2`, and
+`2^32-1`. This remains a sampled audit, not an analytic proof over all `2^32`
+inputs.
