@@ -21,6 +21,8 @@ volatile double price_sink = 0.0;
 struct Measurement {
   double seconds;
   double price;
+  double batch_seconds;
+  std::uint64_t calls;
 };
 
 double median(std::vector<double> values) {
@@ -36,7 +38,40 @@ template <class Function> Measurement measure(Function &&function) {
   const double price = function();
   const auto stop = Clock::now();
   price_sink = price;
-  return {std::chrono::duration<double>(stop - start).count(), price};
+  const double seconds = std::chrono::duration<double>(stop - start).count();
+  return {seconds, price, seconds, 1U};
+}
+
+template <class Function>
+Measurement measure_batch(Function &&function, std::uint64_t calls) {
+  double price = 0.0;
+  const auto start = Clock::now();
+  for (std::uint64_t call = 0; call < calls; ++call) {
+    price = function();
+  }
+  const auto stop = Clock::now();
+  price_sink = price;
+  const double batch_seconds =
+      std::chrono::duration<double>(stop - start).count();
+  return {batch_seconds / static_cast<double>(calls), price, batch_seconds,
+          calls};
+}
+
+template <class Function>
+std::uint64_t calibrate_calls(Function &&function, double first_seconds,
+                              double target_seconds) {
+  constexpr std::uint64_t kMaximumCalls = 100000000U;
+  const double safe_seconds = std::max(first_seconds, 1.0e-9);
+  std::uint64_t calls =
+      static_cast<std::uint64_t>(std::ceil(target_seconds / safe_seconds));
+  calls = std::clamp<std::uint64_t>(calls, 1U, kMaximumCalls);
+  const Measurement probe = measure_batch(function, calls);
+  if (probe.batch_seconds < 0.8 * target_seconds) {
+    const double scaled = std::ceil(static_cast<double>(calls) *
+                                    target_seconds / probe.batch_seconds);
+    calls = static_cast<std::uint64_t>(std::min<double>(scaled, kMaximumCalls));
+  }
+  return calls;
 }
 
 std::uint64_t parse_positive(const char *text, const char *name) {
@@ -51,8 +86,9 @@ std::uint64_t parse_positive(const char *text, const char *name) {
 void add_sample(const char *name, const Measurement &measurement,
                 std::uint64_t samples, std::vector<double> &times) {
   times.push_back(measurement.seconds);
-  std::cout << "RAW name=" << name << " seconds=" << measurement.seconds
-            << " gvalues_per_s="
+  std::cout << "RAW name=" << name << " calls=" << measurement.calls
+            << " batch_seconds=" << measurement.batch_seconds
+            << " seconds=" << measurement.seconds << " gvalues_per_s="
             << (static_cast<double>(samples) / measurement.seconds / 1.0e9)
             << " price=" << measurement.price << '\n';
 }
@@ -80,9 +116,11 @@ int main(int argc, char **argv) {
         argc > 2 ? parse_positive(argv[2], "warmups") : 3U;
     const std::uint64_t quartets =
         argc > 3 ? parse_positive(argv[3], "quartets") : 15U;
-    if (argc > 4) {
+    const std::uint64_t target_ms =
+        argc > 4 ? parse_positive(argv[4], "target_ms") : 20U;
+    if (argc > 5) {
       std::cerr << "usage: " << argv[0]
-                << " [blocks=12207] [warmups=3] [quartets=15]\n";
+                << " [blocks=12207] [warmups=3] [quartets=15] [target_ms=20]\n";
       return 2;
     }
     if (blocks > clean_european::kMaxBlocks) {
@@ -148,10 +186,18 @@ int main(int argc, char **argv) {
         (void)run_clean();
       }
     }
+    const double target_seconds = static_cast<double>(target_ms) * 1.0e-3;
+    const std::uint64_t clean_calls =
+        calibrate_calls(run_clean, clean_first.seconds, target_seconds);
+    const std::uint64_t sdk_calls =
+        calibrate_calls(run_sdk, sdk_first.seconds, target_seconds);
 
     std::cout << std::setprecision(17);
     std::cout << "CONTROLLED_RUN blocks=" << blocks << " values=" << samples
               << " warmups=" << warmups << " quartets=" << quartets
+              << " target_ms=" << target_ms
+              << " clean_batch_calls=" << clean_calls
+              << " sdk_batch_calls=" << sdk_calls
               << " order=alternating_ABBA mode=sdk_reduced_fma\n";
     std::cout << "SETUP name=clean_group12 seconds=" << clean_setup_seconds
               << " first_generation_seconds=" << clean_first.seconds
@@ -171,10 +217,10 @@ int main(int argc, char **argv) {
     for (std::uint64_t quartet = 0; quartet < quartets; ++quartet) {
       std::cout << "QUARTET index=" << quartet << '\n';
       if ((quartet & 1U) == 0U) {
-        const Measurement a0 = measure(run_clean);
-        const Measurement b0 = measure(run_sdk);
-        const Measurement b1 = measure(run_sdk);
-        const Measurement a1 = measure(run_clean);
+        const Measurement a0 = measure_batch(run_clean, clean_calls);
+        const Measurement b0 = measure_batch(run_sdk, sdk_calls);
+        const Measurement b1 = measure_batch(run_sdk, sdk_calls);
+        const Measurement a1 = measure_batch(run_clean, clean_calls);
         clean_price = a1.price;
         sdk_price = b1.price;
         add_sample("clean_group12", a0, samples, clean_times);
@@ -182,10 +228,10 @@ int main(int argc, char **argv) {
         add_sample("pableric_sdk", b1, samples, sdk_times);
         add_sample("clean_group12", a1, samples, clean_times);
       } else {
-        const Measurement b0 = measure(run_sdk);
-        const Measurement a0 = measure(run_clean);
-        const Measurement a1 = measure(run_clean);
-        const Measurement b1 = measure(run_sdk);
+        const Measurement b0 = measure_batch(run_sdk, sdk_calls);
+        const Measurement a0 = measure_batch(run_clean, clean_calls);
+        const Measurement a1 = measure_batch(run_clean, clean_calls);
+        const Measurement b1 = measure_batch(run_sdk, sdk_calls);
         clean_price = a1.price;
         sdk_price = b1.price;
         add_sample("pableric_sdk", b0, samples, sdk_times);

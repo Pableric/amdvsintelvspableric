@@ -51,11 +51,19 @@ cmake -S benchmarks/european-clean \
 cmake --build benchmarks/european-clean/build -j
 ```
 
-Run approximately 100 million values, with three warmups and fifteen ABBA
-quartets. Everything is printed to stdout:
+Run approximately 100 million values, with three warmups, fifteen ABBA
+quartets, and automatically calibrated 20 ms inner batches. Everything is
+printed to stdout:
 
 ```bash
 ./benchmarks/european-clean/build/bench_clean_vs_sdk 12207 3 15
+```
+
+The same calibrated harness can measure a two-block (16,384-value) price
+without reducing the observation to sub-microsecond clock noise:
+
+```bash
+./benchmarks/european-clean/build/bench_clean_vs_sdk 2 3 15 20
 ```
 
 For a controlled native result, bind the command to one permitted CPU and its
