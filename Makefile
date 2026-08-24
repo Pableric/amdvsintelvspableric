@@ -6,12 +6,18 @@ MKL_CPPFLAGS := -I$(MKLROOT)/include
 MKL_LDFLAGS := -L$(MKLROOT)/lib -Wl,-rpath,$(MKLROOT)/lib
 MKL_LIBS := -lmkl_rt -lpthread -lm -ldl
 
-AOCLROOT ?= /opt/aocl/gcc/ST
+AOCLROOT ?= $(AOCL_ROOT)
+ifeq ($(strip $(AOCLROOT)),)
+AOCLROOT := /opt/aocl/gcc/ST
+endif
 AOCL_CPPFLAGS ?= -I$(AOCLROOT)/include_LP64
 AOCL_LDFLAGS ?= -L$(AOCLROOT)/lib_LP64 -Wl,-rpath,$(AOCLROOT)/lib_LP64
 AOCL_LIBS ?= -Wl,--no-as-needed -lrng_amd -lamdsecrng -lamdlibm -lblis -Wl,--as-needed -lgfortran -lpthread -lm
 
-OPENRNGROOT ?= third_party/openrng
+OPENRNGROOT ?= $(OPENRNG_ROOT)
+ifeq ($(strip $(OPENRNGROOT)),)
+OPENRNGROOT := third_party/openrng
+endif
 OPENRNG_CPPFLAGS ?= -I$(OPENRNGROOT)/include
 OPENRNG_LDFLAGS ?= -L$(OPENRNGROOT)/lib -L$(AOCLROOT)/lib -Wl,-rpath,'$$ORIGIN/../third_party/openrng/lib' -Wl,-rpath,$(AOCLROOT)/lib
 OPENRNG_LIBS ?= -lopenrng -lalm -lm
