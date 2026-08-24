@@ -28,9 +28,11 @@ For an 8192-value block, ordinary dimension-1 Sobol places exactly one point in
 each of 8192 equal strata. The block contributes one shared 19-bit offset. The
 hot loop broadcasts that offset, evaluates precomputed cubic Hermite
 coefficients with three AVX-512 FMAs, and writes 16 f32 Gaussian values at a
-time. The numerically sensitive outer 16 strata on each side are prepared with
-a high-accuracy scalar inverse CDF outside the generation timer. The reported
-`setup_seconds` makes that one-time cost visible.
+time. Eight Sobol blocks are tiled together so each coefficient vector is
+loaded once and reused for eight distinct block offsets. The numerically
+sensitive outer 16 strata on each side are prepared with a high-accuracy scalar
+inverse CDF outside the generation timer. The reported `setup_seconds` makes
+that one-time cost visible.
 
 Output is a native permutation within each block, not the original index order.
 The cached path is intended for output that remains cache-resident; the

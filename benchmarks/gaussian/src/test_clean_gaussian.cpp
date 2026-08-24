@@ -87,13 +87,27 @@ int main() {
 
         void* cached_raw = nullptr;
         void* streaming_raw = nullptr;
+        void* batch_cached_raw = nullptr;
+        void* batch_streaming_raw = nullptr;
         const std::size_t bytes = clean_gaussian::kBlockSize * sizeof(float);
         if (posix_memalign(&cached_raw, 64, bytes) != 0 ||
-            posix_memalign(&streaming_raw, 64, bytes) != 0) {
+            posix_memalign(&streaming_raw, 64, bytes) != 0 ||
+            posix_memalign(&batch_cached_raw, 64, 8U * bytes) != 0 ||
+            posix_memalign(&batch_streaming_raw, 64, 8U * bytes) != 0) {
             throw std::runtime_error("posix_memalign failed");
         }
         auto* cached = static_cast<float*>(cached_raw);
         auto* streaming = static_cast<float*>(streaming_raw);
+        auto* batch_cached = static_cast<float*>(batch_cached_raw);
+        auto* batch_streaming = static_cast<float*>(batch_streaming_raw);
+
+        if (clean_gaussian::generate(
+                batch_cached, 8U, clean_gaussian::StoreMode::cached) != 0 ||
+            clean_gaussian::generate(
+                batch_streaming, 8U, clean_gaussian::StoreMode::streaming) != 0 ||
+            std::memcmp(batch_cached, batch_streaming, 8U * bytes) != 0) {
+            throw std::runtime_error("eight-block cached/streaming generation mismatch");
+        }
 
         const std::array<std::uint32_t, 8> blocks = {
             0U, 1U, 2U, 3U, 5U, 7U, 10U, 31U,
@@ -135,6 +149,13 @@ int main() {
             }
             if (std::memcmp(cached, streaming, bytes) != 0) {
                 throw std::runtime_error("cached and streaming output differ");
+            }
+            if (block < 8U &&
+                std::memcmp(cached,
+                            batch_cached + static_cast<std::uint64_t>(block) *
+                                               clean_gaussian::kBlockSize,
+                            bytes) != 0) {
+                throw std::runtime_error("single-block and grouped output differ");
             }
             if (!hashes.insert(hash_block(cached)).second) {
                 throw std::runtime_error("duplicate generated block");
@@ -195,6 +216,8 @@ int main() {
 
         std::free(cached_raw);
         std::free(streaming_raw);
+        std::free(batch_cached_raw);
+        std::free(batch_streaming_raw);
         return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7
                    ? 0
                    : 1;

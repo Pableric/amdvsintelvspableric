@@ -20,6 +20,7 @@ constexpr float kInvOffsetCountF = 1.0f / static_cast<float>(kOffsetCount);
 constexpr std::uint32_t kEdgeStrata = 16;
 constexpr std::uint32_t kEdgeValuesPerBlock = 2U * kEdgeStrata;
 constexpr std::uint32_t kCentralCount = kBlockSize - kEdgeValuesPerBlock;
+constexpr std::uint32_t kBlockGroup = 8;
 
 alignas(64) std::array<float, kBlockSize> g_c0{};
 alignas(64) std::array<float, kBlockSize> g_c1{};
@@ -164,8 +165,69 @@ void generate_block_kernel(float* output, std::uint32_t block_index, bool stream
 }
 
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+void generate_block_group_kernel(float* output,
+                                 std::uint32_t first_block,
+                                 bool streaming) {
+    // Reuse each 256-byte coefficient tuple for eight independent Sobol block
+    // offsets. This reduces hot coefficient traffic from 16 to 2 bytes per
+    // generated value while keeping eight streaming stores within the usual
+    // write-combining-buffer budget.
+    __m512 offsets[kBlockGroup];
+    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+        const std::uint32_t offset = block_offset(first_block + lane);
+        offsets[lane] = _mm512_set1_ps(static_cast<float>(offset) * kInvOffsetCountF);
+    }
+
+    for (std::uint32_t position = 0; position < kCentralCount; position += 16U) {
+        const __m512 c0 = _mm512_load_ps(g_c0.data() + position);
+        const __m512 c1 = _mm512_load_ps(g_c1.data() + position);
+        const __m512 c2 = _mm512_load_ps(g_c2.data() + position);
+        const __m512 c3 = _mm512_load_ps(g_c3.data() + position);
+#pragma GCC unroll 8
+        for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+            __m512 z = _mm512_fmadd_ps(c3, offsets[lane], c2);
+            z = _mm512_fmadd_ps(z, offsets[lane], c1);
+            z = _mm512_fmadd_ps(z, offsets[lane], c0);
+            float* destination = output +
+                                 static_cast<std::uint64_t>(lane) * kBlockSize +
+                                 position;
+            if (streaming) {
+                _mm512_stream_ps(destination, z);
+            } else {
+                _mm512_store_ps(destination, z);
+            }
+        }
+    }
+
+    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+        const std::uint32_t block = first_block + lane;
+        const float* edges =
+            g_edge_values.data() + static_cast<std::uint64_t>(block) * kEdgeValuesPerBlock;
+        float* destination = output + static_cast<std::uint64_t>(lane) * kBlockSize +
+                             kCentralCount;
+        const __m512 lower = _mm512_loadu_ps(edges);
+        const __m512 upper = _mm512_loadu_ps(edges + kEdgeStrata);
+        if (streaming) {
+            _mm512_stream_ps(destination, lower);
+            _mm512_stream_ps(destination + kEdgeStrata, upper);
+        } else {
+            _mm512_store_ps(destination, lower);
+            _mm512_store_ps(destination + kEdgeStrata, upper);
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 int generate_kernel(float* output, std::uint64_t num_blocks, bool streaming) {
-    for (std::uint32_t block = 0; block < static_cast<std::uint32_t>(num_blocks); ++block) {
+    std::uint32_t block = 0;
+    for (; block + kBlockGroup <= static_cast<std::uint32_t>(num_blocks);
+         block += kBlockGroup) {
+        generate_block_group_kernel(
+            output + static_cast<std::uint64_t>(block) * kBlockSize,
+            block,
+            streaming);
+    }
+    for (; block < static_cast<std::uint32_t>(num_blocks); ++block) {
         generate_block_kernel(output + static_cast<std::uint64_t>(block) * kBlockSize,
                               block,
                               streaming);
