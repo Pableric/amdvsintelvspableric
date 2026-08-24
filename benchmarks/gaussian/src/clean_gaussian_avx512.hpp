@@ -31,6 +31,10 @@ int generate_interleaved(float* output, std::uint64_t num_blocks, StoreMode mode
 // load. Exposed separately so hardware can select the better tile empirically.
 int generate_interleaved16(float* output, std::uint64_t num_blocks, StoreMode mode);
 
+// Final register-resident candidate: twenty-four offsets plus four coefficient
+// vectors and one result vector occupy 29 of AVX-512's 32 ZMM registers.
+int generate_interleaved24(float* output, std::uint64_t num_blocks, StoreMode mode);
+
 // Correctness hook: generate one block at an arbitrary public Sobol block index.
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode);
 

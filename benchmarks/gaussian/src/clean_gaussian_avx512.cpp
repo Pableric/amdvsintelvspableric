@@ -237,7 +237,7 @@ void generate_block_group_interleaved_kernel(float* output,
         const __m512 c1 = _mm512_load_ps(g_c1.data() + position);
         const __m512 c2 = _mm512_load_ps(g_c2.data() + position);
         const __m512 c3 = _mm512_load_ps(g_c3.data() + position);
-#pragma GCC unroll 16
+#pragma GCC unroll 24
         for (std::uint32_t lane = 0; lane < Group; ++lane) {
             __m512 z = _mm512_fmadd_ps(c3, offsets[lane], c2);
             z = _mm512_fmadd_ps(z, offsets[lane], c1);
@@ -407,6 +407,24 @@ int generate_interleaved16(float* output,
                            std::uint64_t num_blocks,
                            StoreMode mode) {
     constexpr std::uint32_t group = 16;
+    if (output == nullptr || num_blocks == 0 || num_blocks > kMaxBlocks ||
+        !avx512_supported() ||
+        (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {
+        return -1;
+    }
+    prepare_blocks(num_blocks);
+    const std::uint64_t bytes =
+        num_blocks * static_cast<std::uint64_t>(kBlockSize) * sizeof(float);
+    const bool streaming = mode == StoreMode::streaming ||
+                           (mode == StoreMode::automatic &&
+                            bytes >= 4U * 1024U * 1024U);
+    return generate_interleaved_kernel<group>(output, num_blocks, streaming);
+}
+
+int generate_interleaved24(float* output,
+                           std::uint64_t num_blocks,
+                           StoreMode mode) {
+    constexpr std::uint32_t group = 24;
     if (output == nullptr || num_blocks == 0 || num_blocks > kMaxBlocks ||
         !avx512_supported() ||
         (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {

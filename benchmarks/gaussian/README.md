@@ -1,11 +1,12 @@
 # Gaussian SDK vs oneMKL vs AMD OpenRNG
 
-This benchmark measures seven single-threaded `float` Gaussian paths:
+This benchmark measures eight single-threaded `float` Gaussian paths:
 
 - Independent clean-room AVX-512 Sobol Gaussian, cached stores
 - Independent clean-room AVX-512 Sobol Gaussian, streaming stores
 - Independent clean-room AVX-512 Sobol Gaussian, interleaved streaming stores
 - Independent clean-room AVX-512 Sobol Gaussian, 16-block interleaved stores
+- Independent clean-room AVX-512 Sobol Gaussian, 24-block interleaved stores
 - Pableric `generate_sobol` (dimension 1, native 8192-value blocks, AVX-512)
 - Intel oneMKL Sobol + Gaussian ICDF (dimension 1)
 - AMD OpenRNG Sobol + Gaussian ICDF (dimension 1)
@@ -52,6 +53,10 @@ consumer is insensitive to point order.
 sixteen-block tile. It halves coefficient traffic relative to the eight-block
 candidate and is kept as a separate row because the larger live-register set
 and loop body can help or hurt depending on the microarchitecture.
+
+`clean_avx512_streaming_interleaved24` is the largest candidate that keeps the
+offsets, coefficients, and result in the architectural ZMM register file. It
+uses 29 of 32 ZMM registers and is retained separately for native measurement.
 
 ## Requirements
 
@@ -124,12 +129,22 @@ clean_avx512_cached
 clean_avx512_streaming
 clean_avx512_streaming_interleaved
 clean_avx512_streaming_interleaved16
+clean_avx512_streaming_interleaved24
 sdk_generate_sobol
 mkl_vsl_sobol_gaussian_icdf
 openrng_sobol_gaussian_icdf
 ```
 
 `openrng_sobol_gaussian_boxmuller2` is deliberately labelled separately.
+
+For the focused Pableric comparison, skip Intel, AMD, the cached path, and the
+native streaming control, and suppress detailed diagnostic blocks:
+
+```sh
+./benchmarks/gaussian/build/bench_gaussian_all \
+  --blocks 12207 --threads 1 --warmup 3 --iterations 9 \
+  --mode showdown --compact
+```
 
 ## Building AMD OpenRNG
 

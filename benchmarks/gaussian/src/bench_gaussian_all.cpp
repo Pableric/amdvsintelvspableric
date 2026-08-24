@@ -162,6 +162,7 @@ struct Options {
     int warmup = 3;
     std::string mode = "all";
     bool ram_benchmark = true;
+    bool compact = false;
     std::string csv_path;
 };
 
@@ -188,6 +189,7 @@ struct Comparison {
     const Summary* clean_streaming = nullptr;
     const Summary* clean_streaming_interleaved = nullptr;
     const Summary* clean_streaming_interleaved16 = nullptr;
+    const Summary* clean_streaming_interleaved24 = nullptr;
     const Summary* mkl = nullptr;
     const Summary* openrng_icdf = nullptr;
     const Summary* openrng_boxmuller2 = nullptr;
@@ -201,8 +203,9 @@ struct Comparison {
         << "  --threads N      MKL thread count to request and report (default 1)\n"
         << "  --iterations N   Warm measured iterations (default 10)\n"
         << "  --warmup N       Untimed warmup iterations before warm timing (default 3)\n"
-        << "  --mode MODE      clean, sdk, mkl, openrng, both, or all (default all)\n"
+        << "  --mode MODE      showdown, clean, sdk, mkl, openrng, both, or all\n"
         << "  --no-ram         Skip RAM write ceiling benchmark\n"
+        << "  --compact        Print only the speed table and direct comparisons\n"
         << "  --csv PATH       Also write CSV output\n"
         << "  --help           Show this help\n";
     std::exit(2);
@@ -249,12 +252,15 @@ Options parse_options(int argc, char** argv) {
             options.warmup = parse_int(need_value("--warmup"), "--warmup");
         } else if (arg == "--mode") {
             options.mode = need_value("--mode");
-            if (options.mode != "clean" && options.mode != "sdk" && options.mode != "mkl" &&
+            if (options.mode != "showdown" && options.mode != "clean" &&
+                options.mode != "sdk" && options.mode != "mkl" &&
                 options.mode != "openrng" && options.mode != "both" && options.mode != "all") {
                 throw std::runtime_error("invalid --mode: " + options.mode);
             }
         } else if (arg == "--no-ram") {
             options.ram_benchmark = false;
+        } else if (arg == "--compact") {
+            options.compact = true;
         } else if (arg == "--csv") {
             options.csv_path = need_value("--csv");
         } else {
@@ -415,6 +421,8 @@ Summary benchmark_sdk(float* output, uint64_t blocks, uint64_t count, int warmup
     return summarize("sdk_generate_sobol", cold, warm);
 }
 
+using CleanGenerateFn = int (*)(float*, std::uint64_t, clean_gaussian::StoreMode);
+
 Summary benchmark_clean(float* output,
                         uint64_t blocks,
                         uint64_t count,
@@ -422,18 +430,13 @@ Summary benchmark_clean(float* output,
                         int iterations,
                         clean_gaussian::StoreMode store_mode,
                         const std::string& name,
-                        bool interleaved = false,
-                        bool interleaved16 = false) {
+                        CleanGenerateFn generator = clean_gaussian::generate) {
     // Table and exact-tail construction is setup work, not generation work.
     const auto setup_start = Clock::now();
     clean_gaussian::prepare_blocks(blocks);
     const auto setup_end = Clock::now();
     auto generate = [&]() {
-        const int rc = interleaved16
-                           ? clean_gaussian::generate_interleaved16(output, blocks, store_mode)
-                       : interleaved
-                           ? clean_gaussian::generate_interleaved(output, blocks, store_mode)
-                           : clean_gaussian::generate(output, blocks, store_mode);
+        const int rc = generator(output, blocks, store_mode);
         if (rc != 0) {
             throw std::runtime_error(name + " failed with rc=" + std::to_string(rc));
         }
@@ -611,6 +614,8 @@ Comparison compare_summaries(const std::vector<Summary>& summaries) {
         find_summary(summaries, "clean_avx512_streaming_interleaved");
     comparison.clean_streaming_interleaved16 =
         find_summary(summaries, "clean_avx512_streaming_interleaved16");
+    comparison.clean_streaming_interleaved24 =
+        find_summary(summaries, "clean_avx512_streaming_interleaved24");
     comparison.mkl = find_summary(summaries, "mkl_vsl_sobol_gaussian_icdf");
     comparison.openrng_icdf = find_summary(summaries, "openrng_sobol_gaussian_icdf");
     comparison.openrng_boxmuller2 = find_summary(summaries, "openrng_sobol_gaussian_boxmuller2");
@@ -627,7 +632,10 @@ std::string fmt_or_na(double value, int precision = 3) {
     return out.str();
 }
 
-void print_comparison_table(const std::vector<Summary>& summaries, uint64_t count, uint64_t bytes) {
+void print_comparison_table(const std::vector<Summary>& summaries,
+                            uint64_t count,
+                            uint64_t bytes,
+                            bool compact) {
     const Comparison comparison = compare_summaries(summaries);
     std::cout << "=== Speed comparison (warm median, stores included) ===\n";
     std::cout << std::left << std::setw(42) << "name"
@@ -671,6 +679,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                            "CleanStreamingInterleaved");
     print_clean_comparison(comparison.clean_streaming_interleaved16,
                            "CleanStreamingInterleaved16");
+    print_clean_comparison(comparison.clean_streaming_interleaved24,
+                           "CleanStreamingInterleaved24");
     if (comparison.sdk && comparison.mkl && comparison.mkl->warm_median_seconds > 0.0) {
         const double speedup = comparison.mkl->warm_median_seconds / comparison.sdk->warm_median_seconds;
         std::cout << "SDK_vs_MKL_speedup=" << fmt_or_na(speedup, 3) << "x"
@@ -705,7 +715,7 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                   << "  ram_gibps=" << fmt_or_na(warm_median_gib_per_second(*comparison.ram, bytes))
                   << "\n";
     }
-    if (comparison.sdk) {
+    if (comparison.sdk && !compact) {
         const double sdk_gibps = warm_median_gib_per_second(*comparison.sdk, bytes);
         const double clean_cached_gibps = comparison.clean_cached
                                               ? warm_median_gib_per_second(*comparison.clean_cached, bytes)
@@ -720,6 +730,10 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
         const double clean_streaming_interleaved16_gibps =
             comparison.clean_streaming_interleaved16
                 ? warm_median_gib_per_second(*comparison.clean_streaming_interleaved16, bytes)
+                : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_interleaved24_gibps =
+            comparison.clean_streaming_interleaved24
+                ? warm_median_gib_per_second(*comparison.clean_streaming_interleaved24, bytes)
                 : std::numeric_limits<double>::quiet_NaN();
         const double mkl_gibps = comparison.mkl ? warm_median_gib_per_second(*comparison.mkl, bytes)
                                                 : std::numeric_limits<double>::quiet_NaN();
@@ -757,6 +771,11 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                 ? comparison.sdk->warm_median_seconds /
                       comparison.clean_streaming_interleaved16->warm_median_seconds
                 : std::numeric_limits<double>::quiet_NaN();
+        const double clean_streaming_interleaved24_vs_sdk =
+            comparison.clean_streaming_interleaved24
+                ? comparison.sdk->warm_median_seconds /
+                      comparison.clean_streaming_interleaved24->warm_median_seconds
+                : std::numeric_limits<double>::quiet_NaN();
         std::cout << "COMPARE sdk_gibps=" << fmt_or_na(sdk_gibps)
                   << " clean_cached_gibps=" << fmt_or_na(clean_cached_gibps)
                   << " clean_streaming_gibps=" << fmt_or_na(clean_streaming_gibps)
@@ -764,6 +783,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                   << fmt_or_na(clean_streaming_interleaved_gibps)
                   << " clean_streaming_interleaved16_gibps="
                   << fmt_or_na(clean_streaming_interleaved16_gibps)
+                  << " clean_streaming_interleaved24_gibps="
+                  << fmt_or_na(clean_streaming_interleaved24_gibps)
                   << " mkl_gibps=" << fmt_or_na(mkl_gibps)
                   << " openrng_icdf_gibps=" << fmt_or_na(openrng_icdf_gibps)
                   << " openrng_boxmuller2_gibps=" << fmt_or_na(openrng_boxmuller2_gibps)
@@ -777,6 +798,8 @@ void print_comparison_table(const std::vector<Summary>& summaries, uint64_t coun
                   << fmt_or_na(clean_streaming_interleaved_vs_sdk, 3)
                   << " clean_streaming_interleaved16_vs_sdk_speedup="
                   << fmt_or_na(clean_streaming_interleaved16_vs_sdk, 3)
+                  << " clean_streaming_interleaved24_vs_sdk_speedup="
+                  << fmt_or_na(clean_streaming_interleaved24_vs_sdk, 3)
                   << "\n";
     }
     std::cout << "\n";
@@ -921,9 +944,11 @@ int main(int argc, char** argv) {
         const bool run_mkl = options.mode == "mkl" || options.mode == "both" ||
                              options.mode == "all";
         const bool run_openrng = options.mode == "openrng" || options.mode == "all";
+        const bool showdown = options.mode == "showdown";
         const bool run_sdk = options.mode == "sdk" || options.mode == "both" ||
-                             options.mode == "all";
-        const bool run_clean = options.mode == "clean" || options.mode == "all";
+                             options.mode == "all" || showdown;
+        const bool run_clean = options.mode == "clean" || options.mode == "all" ||
+                               showdown;
 
         std::unique_ptr<MklApi> mkl;
         if (run_mkl) {
@@ -954,7 +979,9 @@ int main(int argc, char** argv) {
         const uint64_t bytes = count * sizeof(float);
         float* output = static_cast<float*>(aligned_alloc_or_throw(64, static_cast<std::size_t>(bytes)));
 
-        print_environment(options, mkl.get());
+        if (!options.compact) {
+            print_environment(options, mkl.get());
+        }
 
         std::vector<Summary> summaries;
         if (run_sdk) {
@@ -962,22 +989,24 @@ int main(int argc, char** argv) {
             summaries.push_back(benchmark_sdk(output, options.blocks, count, options.warmup, options.iterations));
         }
         if (run_clean) {
-            std::fill(output, output + count, 0.0f);
-            summaries.push_back(benchmark_clean(output,
-                                                options.blocks,
-                                                count,
-                                                options.warmup,
-                                                options.iterations,
-                                                clean_gaussian::StoreMode::cached,
-                                                "clean_avx512_cached"));
-            std::fill(output, output + count, 0.0f);
-            summaries.push_back(benchmark_clean(output,
-                                                options.blocks,
-                                                count,
-                                                options.warmup,
-                                                options.iterations,
-                                                clean_gaussian::StoreMode::streaming,
-                                                "clean_avx512_streaming"));
+            if (!showdown) {
+                std::fill(output, output + count, 0.0f);
+                summaries.push_back(benchmark_clean(output,
+                                                    options.blocks,
+                                                    count,
+                                                    options.warmup,
+                                                    options.iterations,
+                                                    clean_gaussian::StoreMode::cached,
+                                                    "clean_avx512_cached"));
+                std::fill(output, output + count, 0.0f);
+                summaries.push_back(benchmark_clean(output,
+                                                    options.blocks,
+                                                    count,
+                                                    options.warmup,
+                                                    options.iterations,
+                                                    clean_gaussian::StoreMode::streaming,
+                                                    "clean_avx512_streaming"));
+            }
             std::fill(output, output + count, 0.0f);
             summaries.push_back(benchmark_clean(
                 output,
@@ -987,7 +1016,7 @@ int main(int argc, char** argv) {
                 options.iterations,
                 clean_gaussian::StoreMode::streaming,
                 "clean_avx512_streaming_interleaved",
-                true));
+                clean_gaussian::generate_interleaved));
             std::fill(output, output + count, 0.0f);
             summaries.push_back(benchmark_clean(
                 output,
@@ -997,8 +1026,17 @@ int main(int argc, char** argv) {
                 options.iterations,
                 clean_gaussian::StoreMode::streaming,
                 "clean_avx512_streaming_interleaved16",
-                true,
-                true));
+                clean_gaussian::generate_interleaved16));
+            std::fill(output, output + count, 0.0f);
+            summaries.push_back(benchmark_clean(
+                output,
+                options.blocks,
+                count,
+                options.warmup,
+                options.iterations,
+                clean_gaussian::StoreMode::streaming,
+                "clean_avx512_streaming_interleaved24",
+                clean_gaussian::generate_interleaved24));
         }
         if (run_mkl) {
             std::fill(output, output + count, 0.0f);
@@ -1039,10 +1077,12 @@ int main(int argc, char** argv) {
             summaries.push_back(benchmark_ram_write(output, options.blocks, count, options.warmup, options.iterations));
         }
 
-        print_comparison_table(summaries, count, bytes);
-        for (const Summary& summary : summaries) {
-            const int mkl_max_threads = mkl ? mkl->get_max_threads() : 0;
-            print_summary(summary, options.blocks, count, bytes, options, mkl_max_threads);
+        print_comparison_table(summaries, count, bytes, options.compact);
+        if (!options.compact) {
+            for (const Summary& summary : summaries) {
+                const int mkl_max_threads = mkl ? mkl->get_max_threads() : 0;
+                print_summary(summary, options.blocks, count, bytes, options, mkl_max_threads);
+            }
         }
 
         if (!options.csv_path.empty()) {
