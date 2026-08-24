@@ -89,17 +89,23 @@ int main() {
         void* streaming_raw = nullptr;
         void* batch_cached_raw = nullptr;
         void* batch_streaming_raw = nullptr;
+        void* interleaved_cached_raw = nullptr;
+        void* interleaved_streaming_raw = nullptr;
         const std::size_t bytes = clean_gaussian::kBlockSize * sizeof(float);
         if (posix_memalign(&cached_raw, 64, bytes) != 0 ||
             posix_memalign(&streaming_raw, 64, bytes) != 0 ||
             posix_memalign(&batch_cached_raw, 64, 8U * bytes) != 0 ||
-            posix_memalign(&batch_streaming_raw, 64, 8U * bytes) != 0) {
+            posix_memalign(&batch_streaming_raw, 64, 8U * bytes) != 0 ||
+            posix_memalign(&interleaved_cached_raw, 64, 8U * bytes) != 0 ||
+            posix_memalign(&interleaved_streaming_raw, 64, 8U * bytes) != 0) {
             throw std::runtime_error("posix_memalign failed");
         }
         auto* cached = static_cast<float*>(cached_raw);
         auto* streaming = static_cast<float*>(streaming_raw);
         auto* batch_cached = static_cast<float*>(batch_cached_raw);
         auto* batch_streaming = static_cast<float*>(batch_streaming_raw);
+        auto* interleaved_cached = static_cast<float*>(interleaved_cached_raw);
+        auto* interleaved_streaming = static_cast<float*>(interleaved_streaming_raw);
 
         if (clean_gaussian::generate(
                 batch_cached, 8U, clean_gaussian::StoreMode::cached) != 0 ||
@@ -107,6 +113,40 @@ int main() {
                 batch_streaming, 8U, clean_gaussian::StoreMode::streaming) != 0 ||
             std::memcmp(batch_cached, batch_streaming, 8U * bytes) != 0) {
             throw std::runtime_error("eight-block cached/streaming generation mismatch");
+        }
+        if (clean_gaussian::generate_interleaved(
+                interleaved_cached, 8U, clean_gaussian::StoreMode::cached) != 0 ||
+            clean_gaussian::generate_interleaved(
+                interleaved_streaming, 8U, clean_gaussian::StoreMode::streaming) != 0 ||
+            std::memcmp(interleaved_cached, interleaved_streaming, 8U * bytes) != 0) {
+            throw std::runtime_error("interleaved cached/streaming generation mismatch");
+        }
+        for (std::uint32_t position = 0; position < kCentralCount; position += 16U) {
+            for (std::uint32_t block = 0; block < 8U; ++block) {
+                const float* native = batch_cached +
+                                      static_cast<std::uint64_t>(block) *
+                                          clean_gaussian::kBlockSize +
+                                      position;
+                const float* interleaved = interleaved_cached +
+                                           (static_cast<std::uint64_t>(position / 16U) * 8U +
+                                            block) *
+                                               16U;
+                if (std::memcmp(native, interleaved, 16U * sizeof(float)) != 0) {
+                    throw std::runtime_error("interleaved central permutation mismatch");
+                }
+            }
+        }
+        for (std::uint32_t block = 0; block < 8U; ++block) {
+            const float* native = batch_cached +
+                                  static_cast<std::uint64_t>(block) *
+                                      clean_gaussian::kBlockSize +
+                                  kCentralCount;
+            const float* interleaved = interleaved_cached +
+                                       static_cast<std::uint64_t>(kCentralCount) * 8U +
+                                       block * 2U * kEdgeStrata;
+            if (std::memcmp(native, interleaved, 2U * kEdgeStrata * sizeof(float)) != 0) {
+                throw std::runtime_error("interleaved tail permutation mismatch");
+            }
         }
 
         const std::array<std::uint32_t, 8> blocks = {
@@ -218,6 +258,8 @@ int main() {
         std::free(streaming_raw);
         std::free(batch_cached_raw);
         std::free(batch_streaming_raw);
+        std::free(interleaved_cached_raw);
+        std::free(interleaved_streaming_raw);
         return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7
                    ? 0
                    : 1;

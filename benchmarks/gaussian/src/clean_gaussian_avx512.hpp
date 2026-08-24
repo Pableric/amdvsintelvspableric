@@ -23,6 +23,10 @@ bool avx512_supported();
 // The first point is Phi^-1(0) = -infinity, as required by the unskipped set.
 int generate(float* output, std::uint64_t num_blocks, StoreMode mode);
 
+// Generates the same complete point set, but interleaves groups of eight
+// blocks at 16-value vector granularity to create one contiguous store stream.
+int generate_interleaved(float* output, std::uint64_t num_blocks, StoreMode mode);
+
 // Correctness hook: generate one block at an arbitrary public Sobol block index.
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode);
 

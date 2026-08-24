@@ -218,6 +218,58 @@ void generate_block_group_kernel(float* output,
 }
 
 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+void generate_block_group_interleaved_kernel(float* output,
+                                             std::uint32_t first_block,
+                                             bool streaming) {
+    __m512 offsets[kBlockGroup];
+    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+        const std::uint32_t offset = block_offset(first_block + lane);
+        offsets[lane] = _mm512_set1_ps(static_cast<float>(offset) * kInvOffsetCountF);
+    }
+
+    // Layout one vector from each block consecutively. Coefficients are still
+    // reused eight ways, but the destination is now one monotonically
+    // increasing stream rather than eight streams separated by 32 KiB.
+    float* destination = output;
+    for (std::uint32_t position = 0; position < kCentralCount; position += 16U) {
+        const __m512 c0 = _mm512_load_ps(g_c0.data() + position);
+        const __m512 c1 = _mm512_load_ps(g_c1.data() + position);
+        const __m512 c2 = _mm512_load_ps(g_c2.data() + position);
+        const __m512 c3 = _mm512_load_ps(g_c3.data() + position);
+#pragma GCC unroll 8
+        for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+            __m512 z = _mm512_fmadd_ps(c3, offsets[lane], c2);
+            z = _mm512_fmadd_ps(z, offsets[lane], c1);
+            z = _mm512_fmadd_ps(z, offsets[lane], c0);
+            if (streaming) {
+                _mm512_stream_ps(destination + lane * 16U, z);
+            } else {
+                _mm512_store_ps(destination + lane * 16U, z);
+            }
+        }
+        destination += kBlockGroup * 16U;
+    }
+
+    // Keep the sixteen lower and sixteen upper tail values for each block in
+    // adjacent vectors at the end of the interleaved tile.
+    for (std::uint32_t lane = 0; lane < kBlockGroup; ++lane) {
+        const std::uint32_t block = first_block + lane;
+        const float* edges =
+            g_edge_values.data() + static_cast<std::uint64_t>(block) * kEdgeValuesPerBlock;
+        const __m512 lower = _mm512_loadu_ps(edges);
+        const __m512 upper = _mm512_loadu_ps(edges + kEdgeStrata);
+        if (streaming) {
+            _mm512_stream_ps(destination, lower);
+            _mm512_stream_ps(destination + 16U, upper);
+        } else {
+            _mm512_store_ps(destination, lower);
+            _mm512_store_ps(destination + 16U, upper);
+        }
+        destination += kEdgeValuesPerBlock;
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 int generate_kernel(float* output, std::uint64_t num_blocks, bool streaming) {
     std::uint32_t block = 0;
     for (; block + kBlockGroup <= static_cast<std::uint32_t>(num_blocks);
@@ -227,6 +279,30 @@ int generate_kernel(float* output, std::uint64_t num_blocks, bool streaming) {
             block,
             streaming);
     }
+    for (; block < static_cast<std::uint32_t>(num_blocks); ++block) {
+        generate_block_kernel(output + static_cast<std::uint64_t>(block) * kBlockSize,
+                              block,
+                              streaming);
+    }
+    if (streaming) {
+        _mm_sfence();
+    }
+    return 0;
+}
+
+__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+int generate_interleaved_kernel(float* output,
+                                std::uint64_t num_blocks,
+                                bool streaming) {
+    std::uint32_t block = 0;
+    for (; block + kBlockGroup <= static_cast<std::uint32_t>(num_blocks);
+         block += kBlockGroup) {
+        generate_block_group_interleaved_kernel(
+            output + static_cast<std::uint64_t>(block) * kBlockSize,
+            block,
+            streaming);
+    }
+    // A partial final tile retains the original per-block native layout.
     for (; block < static_cast<std::uint32_t>(num_blocks); ++block) {
         generate_block_kernel(output + static_cast<std::uint64_t>(block) * kBlockSize,
                               block,
@@ -306,6 +382,23 @@ int generate(float* output, std::uint64_t num_blocks, StoreMode mode) {
                            (mode == StoreMode::automatic &&
                             bytes >= 4U * 1024U * 1024U);
     return generate_kernel(output, num_blocks, streaming);
+}
+
+int generate_interleaved(float* output,
+                         std::uint64_t num_blocks,
+                         StoreMode mode) {
+    if (output == nullptr || num_blocks == 0 || num_blocks > kMaxBlocks ||
+        !avx512_supported() ||
+        (reinterpret_cast<std::uintptr_t>(output) & 63U) != 0U) {
+        return -1;
+    }
+    prepare_blocks(num_blocks);
+    const std::uint64_t bytes =
+        num_blocks * static_cast<std::uint64_t>(kBlockSize) * sizeof(float);
+    const bool streaming = mode == StoreMode::streaming ||
+                           (mode == StoreMode::automatic &&
+                            bytes >= 4U * 1024U * 1024U);
+    return generate_interleaved_kernel(output, num_blocks, streaming);
 }
 
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode) {
