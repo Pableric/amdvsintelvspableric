@@ -122,6 +122,23 @@ target_compile_options(test_clean_gaussian PRIVATE -O3 -Wall -Wextra -Wpedantic)
 target_link_libraries(test_clean_gaussian PRIVATE pthread m)
 add_test(NAME clean_gaussian_correctness COMMAND test_clean_gaussian)
 set_tests_properties(clean_gaussian_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
+find_path(MPFR_INCLUDE_DIR mpfr.h)
+find_library(MPFR_LIBRARY NAMES mpfr)
+find_library(GMP_LIBRARY NAMES gmp)
+if(MPFR_INCLUDE_DIR AND MPFR_LIBRARY AND GMP_LIBRARY)
+  add_executable(test_clean_gaussian_mpfr
+    src/test_clean_gaussian_mpfr.cpp
+    src/clean_gaussian_avx512.cpp)
+  target_include_directories(test_clean_gaussian_mpfr PRIVATE "${MPFR_INCLUDE_DIR}")
+  target_compile_options(test_clean_gaussian_mpfr PRIVATE -O3 -Wall -Wextra -Wpedantic)
+  target_link_libraries(test_clean_gaussian_mpfr PRIVATE
+    "${MPFR_LIBRARY}" "${GMP_LIBRARY}" pthread m)
+  add_test(NAME clean_gaussian_mpfr COMMAND test_clean_gaussian_mpfr)
+  set_tests_properties(clean_gaussian_mpfr PROPERTIES SKIP_RETURN_CODE 77)
+else()
+  message(STATUS "MPFR/GMP development files not found; MPFR oracle test disabled")
+endif()
 add_test(NAME black_box_boundary
   COMMAND "${CMAKE_CURRENT_LIST_DIR}/scripts/check_black_box_boundary.sh" "${CMAKE_CURRENT_LIST_DIR}")
 add_test(NAME smoke_mkl

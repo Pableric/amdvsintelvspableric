@@ -1,12 +1,13 @@
 # Gaussian SDK vs oneMKL vs AMD OpenRNG
 
-This benchmark measures eight single-threaded `float` Gaussian paths:
+This benchmark measures nine single-threaded `float` Gaussian paths:
 
 - Independent clean-room AVX-512 Sobol Gaussian, cached stores
 - Independent clean-room AVX-512 Sobol Gaussian, streaming stores
 - Independent clean-room AVX-512 Sobol Gaussian, interleaved streaming stores
 - Independent clean-room AVX-512 Sobol Gaussian, 16-block interleaved stores
 - Independent clean-room AVX-512 Sobol Gaussian, 24-block interleaved stores
+- Independent clean-room AVX-512 Sobol Gaussian, quadratic 24-block interleaved stores
 - Pableric `generate_sobol` (dimension 1, native 8192-value blocks, AVX-512)
 - Intel oneMKL Sobol + Gaussian ICDF (dimension 1)
 - AMD OpenRNG Sobol + Gaussian ICDF (dimension 1)
@@ -58,6 +59,13 @@ and loop body can help or hurt depending on the microarchitecture.
 offsets, coefficients, and result in the architectural ZMM register file. It
 uses 29 of 32 ZMM registers and is retained separately for native measurement.
 
+`clean_avx512_quadratic_interleaved24` reduces the smooth central transform
+from three FMAs to two. Three Chebyshev-node samples define one quadratic per
+stratum. The outer 32 strata on each side use high-accuracy setup-time values;
+the other 8128 values per block stay in the two-FMA vector loop. It emits the
+same point set in a separately documented permutation and keeps the cubic B24
+row as the production-accuracy performance control.
+
 ## Requirements
 
 - Linux x86-64 host with AVX-512F for native SDK execution
@@ -65,6 +73,7 @@ uses 29 of 32 ZMM registers and is retained separately for native measurement.
 - Intel oneMKL (`MKLROOT`)
 - AMD OpenRNG LP64 build (`OPENRNG_ROOT`)
 - Matching AOCL-LibM installation (`AOCL_ROOT`)
+- MPFR and GMP development files for the optional 256-bit oracle test
 
 Pableric's SDK is an evaluation-only closed binary. Keep any repository that
 contains `lib/libsobol_gaussian.so` private unless the owner grants permission
@@ -130,6 +139,7 @@ clean_avx512_streaming
 clean_avx512_streaming_interleaved
 clean_avx512_streaming_interleaved16
 clean_avx512_streaming_interleaved24
+clean_avx512_quadratic_interleaved24
 sdk_generate_sobol
 mkl_vsl_sobol_gaussian_icdf
 openrng_sobol_gaussian_icdf
@@ -179,4 +189,6 @@ The clean generator correctness test checks the Sobol/Gray-code decomposition,
 all 8192 strata in eight non-adjacent blocks, block uniqueness, cached/streaming
 bit identity, infinities at the unskipped endpoint, and f32 error against an
 independent bisection reference. It is skipped automatically on hosts without
-AVX-512 and can be run through Intel SDE during development.
+AVX-512 and can be run through Intel SDE during development. When MPFR and GMP
+headers are installed, `clean_gaussian_mpfr` additionally checks representative
+central, boundary, and tail values against a 256-bit normal-quantile oracle.

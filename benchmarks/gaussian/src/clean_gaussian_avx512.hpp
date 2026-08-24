@@ -35,6 +35,12 @@ int generate_interleaved16(float* output, std::uint64_t num_blocks, StoreMode mo
 // vectors and one result vector occupy 29 of AVX-512's 32 ZMM registers.
 int generate_interleaved24(float* output, std::uint64_t num_blocks, StoreMode mode);
 
+// Two-FMA quadratic central transform with 32 high-accuracy strata per tail,
+// emitted in the same 24-block vector-interleaved style.
+int generate_quadratic_interleaved24(float* output,
+                                     std::uint64_t num_blocks,
+                                     StoreMode mode);
+
 // Correctness hook: generate one block at an arbitrary public Sobol block index.
 int generate_block(float* output, std::uint32_t block_index, StoreMode mode);
 

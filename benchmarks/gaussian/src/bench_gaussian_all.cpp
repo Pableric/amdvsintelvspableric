@@ -190,6 +190,7 @@ struct Comparison {
     const Summary* clean_streaming_interleaved = nullptr;
     const Summary* clean_streaming_interleaved16 = nullptr;
     const Summary* clean_streaming_interleaved24 = nullptr;
+    const Summary* clean_quadratic_interleaved24 = nullptr;
     const Summary* mkl = nullptr;
     const Summary* openrng_icdf = nullptr;
     const Summary* openrng_boxmuller2 = nullptr;
@@ -616,6 +617,8 @@ Comparison compare_summaries(const std::vector<Summary>& summaries) {
         find_summary(summaries, "clean_avx512_streaming_interleaved16");
     comparison.clean_streaming_interleaved24 =
         find_summary(summaries, "clean_avx512_streaming_interleaved24");
+    comparison.clean_quadratic_interleaved24 =
+        find_summary(summaries, "clean_avx512_quadratic_interleaved24");
     comparison.mkl = find_summary(summaries, "mkl_vsl_sobol_gaussian_icdf");
     comparison.openrng_icdf = find_summary(summaries, "openrng_sobol_gaussian_icdf");
     comparison.openrng_boxmuller2 = find_summary(summaries, "openrng_sobol_gaussian_boxmuller2");
@@ -681,6 +684,8 @@ void print_comparison_table(const std::vector<Summary>& summaries,
                            "CleanStreamingInterleaved16");
     print_clean_comparison(comparison.clean_streaming_interleaved24,
                            "CleanStreamingInterleaved24");
+    print_clean_comparison(comparison.clean_quadratic_interleaved24,
+                           "CleanQuadraticInterleaved24");
     if (comparison.sdk && comparison.mkl && comparison.mkl->warm_median_seconds > 0.0) {
         const double speedup = comparison.mkl->warm_median_seconds / comparison.sdk->warm_median_seconds;
         std::cout << "SDK_vs_MKL_speedup=" << fmt_or_na(speedup, 3) << "x"
@@ -735,6 +740,11 @@ void print_comparison_table(const std::vector<Summary>& summaries,
             comparison.clean_streaming_interleaved24
                 ? warm_median_gib_per_second(*comparison.clean_streaming_interleaved24, bytes)
                 : std::numeric_limits<double>::quiet_NaN();
+        const double clean_quadratic_interleaved24_gibps =
+            comparison.clean_quadratic_interleaved24
+                ? warm_median_gib_per_second(*comparison.clean_quadratic_interleaved24,
+                                             bytes)
+                : std::numeric_limits<double>::quiet_NaN();
         const double mkl_gibps = comparison.mkl ? warm_median_gib_per_second(*comparison.mkl, bytes)
                                                 : std::numeric_limits<double>::quiet_NaN();
         const double openrng_icdf_gibps = comparison.openrng_icdf
@@ -776,6 +786,11 @@ void print_comparison_table(const std::vector<Summary>& summaries,
                 ? comparison.sdk->warm_median_seconds /
                       comparison.clean_streaming_interleaved24->warm_median_seconds
                 : std::numeric_limits<double>::quiet_NaN();
+        const double clean_quadratic_interleaved24_vs_sdk =
+            comparison.clean_quadratic_interleaved24
+                ? comparison.sdk->warm_median_seconds /
+                      comparison.clean_quadratic_interleaved24->warm_median_seconds
+                : std::numeric_limits<double>::quiet_NaN();
         std::cout << "COMPARE sdk_gibps=" << fmt_or_na(sdk_gibps)
                   << " clean_cached_gibps=" << fmt_or_na(clean_cached_gibps)
                   << " clean_streaming_gibps=" << fmt_or_na(clean_streaming_gibps)
@@ -785,6 +800,8 @@ void print_comparison_table(const std::vector<Summary>& summaries,
                   << fmt_or_na(clean_streaming_interleaved16_gibps)
                   << " clean_streaming_interleaved24_gibps="
                   << fmt_or_na(clean_streaming_interleaved24_gibps)
+                  << " clean_quadratic_interleaved24_gibps="
+                  << fmt_or_na(clean_quadratic_interleaved24_gibps)
                   << " mkl_gibps=" << fmt_or_na(mkl_gibps)
                   << " openrng_icdf_gibps=" << fmt_or_na(openrng_icdf_gibps)
                   << " openrng_boxmuller2_gibps=" << fmt_or_na(openrng_boxmuller2_gibps)
@@ -800,6 +817,8 @@ void print_comparison_table(const std::vector<Summary>& summaries,
                   << fmt_or_na(clean_streaming_interleaved16_vs_sdk, 3)
                   << " clean_streaming_interleaved24_vs_sdk_speedup="
                   << fmt_or_na(clean_streaming_interleaved24_vs_sdk, 3)
+                  << " clean_quadratic_interleaved24_vs_sdk_speedup="
+                  << fmt_or_na(clean_quadratic_interleaved24_vs_sdk, 3)
                   << "\n";
     }
     std::cout << "\n";
@@ -1037,6 +1056,16 @@ int main(int argc, char** argv) {
                 clean_gaussian::StoreMode::streaming,
                 "clean_avx512_streaming_interleaved24",
                 clean_gaussian::generate_interleaved24));
+            std::fill(output, output + count, 0.0f);
+            summaries.push_back(benchmark_clean(
+                output,
+                options.blocks,
+                count,
+                options.warmup,
+                options.iterations,
+                clean_gaussian::StoreMode::streaming,
+                "clean_avx512_quadratic_interleaved24",
+                clean_gaussian::generate_quadratic_interleaved24));
         }
         if (run_mkl) {
             std::fill(output, output + count, 0.0f);

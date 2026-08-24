@@ -18,6 +18,9 @@ constexpr std::uint32_t kOffsetCount = 1U << 19;
 constexpr std::uint32_t kEdgeStrata = 16;
 constexpr std::uint32_t kCentralCount =
     clean_gaussian::kBlockSize - 2U * kEdgeStrata;
+constexpr std::uint32_t kQuadraticEdgeStrata = 32;
+constexpr std::uint32_t kQuadraticCentralCount =
+    clean_gaussian::kBlockSize - 2U * kQuadraticEdgeStrata;
 
 std::uint32_t reverse_bits32(std::uint32_t x) {
     x = ((x & 0x55555555U) << 1U) | ((x >> 1U) & 0x55555555U);
@@ -97,6 +100,8 @@ int main() {
         void* native24_raw = nullptr;
         void* interleaved24_cached_raw = nullptr;
         void* interleaved24_streaming_raw = nullptr;
+        void* quadratic24_cached_raw = nullptr;
+        void* quadratic24_streaming_raw = nullptr;
         const std::size_t bytes = clean_gaussian::kBlockSize * sizeof(float);
         if (posix_memalign(&cached_raw, 64, bytes) != 0 ||
             posix_memalign(&streaming_raw, 64, bytes) != 0 ||
@@ -109,7 +114,9 @@ int main() {
             posix_memalign(&interleaved16_streaming_raw, 64, 16U * bytes) != 0 ||
             posix_memalign(&native24_raw, 64, 24U * bytes) != 0 ||
             posix_memalign(&interleaved24_cached_raw, 64, 24U * bytes) != 0 ||
-            posix_memalign(&interleaved24_streaming_raw, 64, 24U * bytes) != 0) {
+            posix_memalign(&interleaved24_streaming_raw, 64, 24U * bytes) != 0 ||
+            posix_memalign(&quadratic24_cached_raw, 64, 25U * bytes) != 0 ||
+            posix_memalign(&quadratic24_streaming_raw, 64, 25U * bytes) != 0) {
             throw std::runtime_error("posix_memalign failed");
         }
         auto* cached = static_cast<float*>(cached_raw);
@@ -124,6 +131,8 @@ int main() {
         auto* native24 = static_cast<float*>(native24_raw);
         auto* interleaved24_cached = static_cast<float*>(interleaved24_cached_raw);
         auto* interleaved24_streaming = static_cast<float*>(interleaved24_streaming_raw);
+        auto* quadratic24_cached = static_cast<float*>(quadratic24_cached_raw);
+        auto* quadratic24_streaming = static_cast<float*>(quadratic24_streaming_raw);
 
         if (clean_gaussian::generate(
                 batch_cached, 8U, clean_gaussian::StoreMode::cached) != 0 ||
@@ -245,6 +254,91 @@ int main() {
             }
         }
 
+        if (clean_gaussian::generate_quadratic_interleaved24(
+                quadratic24_cached, 25U, clean_gaussian::StoreMode::cached) != 0 ||
+            clean_gaussian::generate_quadratic_interleaved24(
+                quadratic24_streaming, 25U, clean_gaussian::StoreMode::streaming) != 0 ||
+            std::memcmp(quadratic24_cached,
+                        quadratic24_streaming,
+                        25U * bytes) != 0) {
+            throw std::runtime_error(
+                "quadratic interleaved24 cached/streaming generation mismatch");
+        }
+
+        std::uint32_t quadratic_maximum_ulp_away_from_zero = 0;
+        double quadratic_maximum_absolute_error = 0.0;
+        std::uint32_t quadratic_worst_block = 0;
+        std::uint32_t quadratic_worst_stratum = 0;
+        float quadratic_worst_actual = 0.0f;
+        float quadratic_worst_reference = 0.0f;
+        std::uint64_t quadratic_checked = 0;
+        const std::array<std::uint32_t, 9> quadratic_blocks = {
+            0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 24U,
+        };
+        for (const std::uint32_t block : quadratic_blocks) {
+            const double t = static_cast<double>(block_offset(block)) /
+                             static_cast<double>(kOffsetCount);
+            for (std::uint32_t k = 0; k < clean_gaussian::kBlockSize; ++k) {
+                std::uint64_t index = 0;
+                const bool central = k >= kQuadraticEdgeStrata &&
+                                     k < clean_gaussian::kBlockSize -
+                                             kQuadraticEdgeStrata;
+                if (block == 24U) {
+                    index = static_cast<std::uint64_t>(block) *
+                            clean_gaussian::kBlockSize;
+                    index += central
+                                 ? k - kQuadraticEdgeStrata
+                                 : kQuadraticCentralCount +
+                                       (k < kQuadraticEdgeStrata
+                                            ? k
+                                            : kQuadraticEdgeStrata + k -
+                                                  (clean_gaussian::kBlockSize -
+                                                   kQuadraticEdgeStrata));
+                } else if (central) {
+                    const std::uint32_t position = k - kQuadraticEdgeStrata;
+                    index = (static_cast<std::uint64_t>(position / 16U) * 24U +
+                             block) *
+                                16U +
+                            position % 16U;
+                } else {
+                    index = static_cast<std::uint64_t>(kQuadraticCentralCount) * 24U +
+                            static_cast<std::uint64_t>(block) *
+                                (2U * kQuadraticEdgeStrata);
+                    index += k < kQuadraticEdgeStrata
+                                 ? k
+                                 : kQuadraticEdgeStrata +
+                                       k - (clean_gaussian::kBlockSize -
+                                            kQuadraticEdgeStrata);
+                }
+                const double p = (static_cast<double>(k) + t) /
+                                 static_cast<double>(clean_gaussian::kBlockSize);
+                const float reference = static_cast<float>(reference_quantile(p));
+                const float actual = quadratic24_cached[index];
+                if (std::isinf(reference) || std::isinf(actual)) {
+                    if (!(std::isinf(reference) && std::isinf(actual) &&
+                          std::signbit(reference) == std::signbit(actual))) {
+                        throw std::runtime_error("quadratic infinite endpoint mismatch");
+                    }
+                } else {
+                    const std::uint32_t ulp = ulp_distance(actual, reference);
+                    if (std::abs(reference) >= 1.0e-4f) {
+                        quadratic_maximum_ulp_away_from_zero =
+                            std::max(quadratic_maximum_ulp_away_from_zero, ulp);
+                    }
+                    const double absolute_error =
+                        std::abs(static_cast<double>(actual) - reference);
+                    if (absolute_error > quadratic_maximum_absolute_error) {
+                        quadratic_maximum_absolute_error = absolute_error;
+                        quadratic_worst_block = block;
+                        quadratic_worst_stratum = k;
+                        quadratic_worst_actual = actual;
+                        quadratic_worst_reference = reference;
+                    }
+                }
+                ++quadratic_checked;
+            }
+        }
+
         const std::array<std::uint32_t, 8> blocks = {
             0U, 1U, 2U, 3U, 5U, 7U, 10U, 31U,
         };
@@ -348,7 +442,15 @@ int main() {
                   << " worst_block=" << worst_block
                   << " worst_position=" << worst_position
                   << " worst_actual=" << worst_actual
-                  << " worst_reference=" << worst_reference << "\n";
+                  << " worst_reference=" << worst_reference
+                  << " quadratic_values_checked=" << quadratic_checked
+                  << " quadratic_max_ulp_abs_ge_1e-4="
+                  << quadratic_maximum_ulp_away_from_zero
+                  << " quadratic_max_abs_error=" << quadratic_maximum_absolute_error
+                  << " quadratic_worst_block=" << quadratic_worst_block
+                  << " quadratic_worst_stratum=" << quadratic_worst_stratum
+                  << " quadratic_worst_actual=" << quadratic_worst_actual
+                  << " quadratic_worst_reference=" << quadratic_worst_reference << "\n";
 
         std::free(cached_raw);
         std::free(streaming_raw);
@@ -362,7 +464,11 @@ int main() {
         std::free(native24_raw);
         std::free(interleaved24_cached_raw);
         std::free(interleaved24_streaming_raw);
-        return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7
+        std::free(quadratic24_cached_raw);
+        std::free(quadratic24_streaming_raw);
+        return maximum_ulp_away_from_zero <= 4U && maximum_absolute_error <= 3.0e-7 &&
+                       quadratic_maximum_ulp_away_from_zero <= 4U &&
+                       quadratic_maximum_absolute_error <= 3.0e-7
                    ? 0
                    : 1;
     } catch (const std::exception& error) {
